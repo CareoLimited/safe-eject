@@ -10,6 +10,11 @@
 </p>
 
 <p align="center">
+  An open-source tool from <a href="https://careolimited.com">Careo Limited</a>, London ·
+  <a href="https://careolimited.com/projects/safe-eject.html">Project page</a>
+</p>
+
+<p align="center">
   <a href="https://github.com/CareoLimited/safe-eject/actions/workflows/tests.yml"><img src="https://github.com/CareoLimited/safe-eject/actions/workflows/tests.yml/badge.svg" alt="Tests"></a>
   <img src="https://img.shields.io/badge/platform-macOS-111?logo=apple" alt="macOS">
   <img src="https://img.shields.io/badge/python-3.9%2B-3776ab?logo=python&logoColor=white" alt="Python 3.9+">
@@ -184,4 +189,4 @@ safe-eject/
 
 ## License
 
-[MIT](LICENSE) © 2026 Careo Limited
+[MIT](LICENSE) © 2026 [Careo Limited](https://careolimited.com)
