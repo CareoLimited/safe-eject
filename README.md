@@ -52,14 +52,19 @@ Even after you close your AI agents (Claude, Codex, Cursor…) and terminal wind
   - **Open database:** quit the app normally so it can finish writing. Force quitting can corrupt the database.
   - **Runs from this disk, loaded in memory, open file, open folder:** each comes with its own short explanation.
 - **Shows where it came from.** For example, `node · started by claude · in iTerm`, so you know which window to close.
-- **Quit & eject in one go.** It asks every process to quit, offers a force quit only for the ones that refuse, and then ejects. macOS services such as Spotlight let go by themselves and are left alone.
+- **Quit & eject in one go.** It asks everything on the disk to quit and then ejects. macOS services such as Spotlight let go by themselves and are left alone.
+  - **Apps are asked to quit like from the Dock,** so they can still ask you to save your work. An app that is still open after 10 seconds is reported as such, and the dashboard never force quits it in bulk. If one of an app's helpers holds the disk, the app itself is asked.
+  - **Command-line tools** get a normal `SIGTERM`. A force quit is only offered for the ones that ignore it.
+- **Doesn't cut off unfinished work.** Running copies and backups (`cp`, `rsync`, `ditto`, `tar`, Time Machine…), virtual machines and attached disk images are listed separately, together with what to do about each one. They are never quit in bulk, and neither is a program that is known to run one of them. The disk isn't ejected until they are done. You can still quit a copy or virtual machine yourself after a confirmation.
+- **Only touches what you agreed to.** A program that starts using the disk after you were asked is left alone and shown to you first. Right before anything is sent, SafeEject checks that the PID still belongs to the same program.
+- **Tells "ejected" from "unmounted".** If macOS only unmounts the volume, you get a warning not to unplug the cable yet, with the names of the volumes that are still mounted from the same disk.
 - **Turns off Spotlight for a disk.** Spotlight indexing is a common reason a disk stays busy. macOS asks for your password when needed.
 - **Small helpers:**
   - Groups processes as AI agents, dev tools, terminals, apps and macOS services.
   - Search, Show in Finder, copy PID.
   - Light and dark themes.
-  - A macOS notification when the disk is ejected.
-- **Live mode.** It re-scans every 3 seconds and pauses while the tab is in the background.
+  - A macOS notification when the disk is ejected, or when it isn't safe to unplug yet.
+- **Live mode.** It re-scans every 3 seconds and pauses while a dialog is open or the tab is in the background.
 - **No dependencies.** A single Python file using only the standard library. No `pip install`, no `npm install`.
 
 ## Install
@@ -123,7 +128,9 @@ safe-eject --list
 # Show what is holding a volume, and why
 safe-eject --scan /Volumes/MyDisk
 
-# Close everything holding it (asks first; --yes skips the question, --force uses SIGKILL)
+# Ask everything holding it to quit (asks you first; --yes skips the question).
+# Copies, backups, virtual machines and disk images are left running, even with --force.
+# --force uses SIGKILL: apps can't ask you to save, so unsaved work is lost.
 safe-eject --kill-all /Volumes/MyDisk
 
 # Eject it
@@ -140,7 +147,7 @@ Example output:
      ↳ open file          /Volumes/MyDisk/projects/storefront/node_modules/.vite/deps/_metadata.json
 ```
 
-The commands exit with a non-zero status when a scan, close or eject fails, so you can use them in scripts.
+The commands exit with a non-zero status when a scan, close or eject fails, so you can use them in scripts. That includes `--kill-all` when something was left running or is still open, and `--eject` when the volume was unmounted but the disk wasn't ejected.
 
 ## Security
 
@@ -158,7 +165,9 @@ SafeEject can terminate processes, so its local API is locked down:
 ## Limitations
 
 - **Visibility.** Without root, `lsof` only sees processes you are allowed to inspect. Processes owned by other users or by the system may not show up.
-- **Categories.** Process groups are based on process names, so an unfamiliar tool may land in the generic "App" group.
+- **Categories.** Process groups are based on process names, so an unfamiliar tool may land in the generic "App" group. That also goes for backup tools and virtual machines SafeEject doesn't know, so check the list before you quit everything. Copies made in Finder aren't recognized either; macOS itself refuses to eject the disk while one is running.
+- **Virtual machines.** macOS doesn't always say which program a virtual machine belongs to. SafeEject leaves UTM, Lima, Tart and Docker alone while one is running; with another program, shut the virtual machine down before you use Quit All.
+- **Permission to quit apps.** If macOS blocks SafeEject from asking an app to quit, SafeEject says so and leaves the app open. Quit the app yourself, or allow it in System Settings > Privacy & Security > Automation.
 
 ## Running the tests
 

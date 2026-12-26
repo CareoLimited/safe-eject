@@ -11,7 +11,7 @@ import plistlib
 import signal
 import subprocess
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import safe_eject
 
@@ -20,7 +20,7 @@ class IsolatedTestCase(unittest.TestCase):
     """No test may run a real command, send a signal or read real disk info."""
 
     def setUp(self):
-        for target in ('subprocess.run', 'os.kill', 'os.statvfs', 'os.listdir', 'os.path.exists', 'os.path.ismount'):
+        for target in ('subprocess.run', 'subprocess.Popen', 'os.kill', 'os.statvfs', 'os.listdir', 'os.path.exists', 'os.path.ismount'):
             patcher = patch('safe_eject.' + target, side_effect=AssertionError('Real call blocked: ' + target))
             mock = patcher.start()
             self.addCleanup(patcher.stop)
@@ -80,6 +80,18 @@ class TestProcessClassification(IsolatedTestCase):
         for name, expected in cases.items():
             with self.subTest(name=name):
                 self.assertEqual(safe_eject.classify_process(name, 5000)[0], expected)
+
+
+    def test_only_programs_that_come_with_macos_count_as_macos(self):
+        cases = {'/Applications/Path Finder.app/Contents/MacOS/Path Finder': False,
+                 '/Applications/Foo.app/Contents/PlugIns/QuickLook.appex/Contents/MacOS/QuickLook': False,
+                 '/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder': True,
+                 '/usr/libexec/securityd': True, '/sbin/launchd': True, 'mds_stores': True}
+        for executable, expected in cases.items():
+            with self.subTest(executable=executable):
+                name = safe_eject.display_name(executable)
+                self.assertEqual(safe_eject.classify_process(name, 5000, executable)[2], expected)
+        self.assertFalse(safe_eject.classify_process('agent', 90, '/Library/Vendor/agent')[2])
 
 
 class TestProcessOrigin(IsolatedTestCase):
@@ -241,11 +253,11 @@ class TestHttpHandlerDirect(IsolatedTestCase):
                 self.assertIn(status, self._execute_request('POST', '/api/kill', b'{"pid":99999}', headers))
 
     def test_valid_same_origin_post(self):
-        with patch('safe_eject.terminate_process', return_value=(True, 'closed')) as terminate:
+        with patch('safe_eject.terminate_process', return_value=safe_eject.QuitResult(True, 'closed')) as terminate:
             out = self._execute_request('POST', '/api/kill', b'{"pid":99999,"force":false}',
                                         {'Origin': 'http://127.0.0.1:5005'})
             self.assertIn('200 OK', out)
-            terminate.assert_called_once_with(99999, force=False)
+            terminate.assert_called_once_with(99999, force=False, started=None)
 
     def test_invalid_json_and_body_lengths(self):
         for body in (b'[]', b'null', b'123', b'"value"', b'{', b'\xff', b'[' * 1100 + b']' * 1100):
@@ -262,10 +274,34 @@ class TestHttpHandlerDirect(IsolatedTestCase):
                  ('/api/kill_all', {'volume': 123}), ('/api/eject', {'volume': []}),
                  ('/api/eject', {'volume': '  '}), ('/api/kill_all', {'volume': '/Volumes/Test', 'include_system': 'false'}),
                  ('/api/spotlight', {'volume': '/Volumes/Test'}), ('/api/spotlight', {'volume': '/Volumes/Test', 'enabled': 'no'}),
+                 ('/api/kill_all', {'volume': '/Volumes/Test', 'pids': '1'}), ('/api/kill_all', {'volume': '/Volumes/Test', 'pids': [True]}),
+                 ('/api/kill', {'pid': 99999, 'started': 5}),
+                 ('/api/kill_all', {'volume': '/Volumes/Test', 'pids': [5], 'started': {'5': 1}}),
                  ('/api/reveal', {'path': 7}), ('/api/reveal', {})]
         for path, body in cases:
             with self.subTest(path=path, body=body):
                 self.assertIn('400 Bad Request', self._execute_request('POST', path, json.dumps(body).encode()))
+
+    def test_an_unmount_reaches_the_dashboard_as_a_warning_not_a_success(self):
+        result = safe_eject.unmounted_only('/Volumes/Test', [], '')
+        with patch('safe_eject.safe_eject_volume', return_value=result), patch('safe_eject.notify'):
+            out = self._execute_request('POST', '/api/eject', b'{"volume":"/Volumes/Test"}')
+        self.assertIn('200 OK', out)
+        self.assertIn('"success": false', out)
+        self.assertIn('"stage": "unmounted_only"', out)
+
+    def test_the_approved_processes_reach_the_bulk_close(self):
+        body = {'volume': '/Volumes/Test', 'pids': [5, 6], 'started': {'5': 'Mon'}}
+        with patch('safe_eject.terminate_all_locks', return_value={'success': True}) as close:
+            self._execute_request('POST', '/api/kill_all', json.dumps(body).encode())
+        close.assert_called_once_with('/Volumes/Test', force=False, include_system=False, only={5: 'Mon', 6: None})
+        with patch('safe_eject.terminate_process', return_value=safe_eject.QuitResult(True, 'closed')) as close:
+            self._execute_request('POST', '/api/kill', b'{"pid":5,"force":true,"started":"Mon"}')
+        close.assert_called_once_with(5, force=True, started='Mon')
+
+    def test_scan_warnings_reach_the_dashboard(self):
+        with patch('safe_eject.get_disk_locks', return_value=safe_eject.LockList(warnings=['not checked'])):
+            self.assertIn('"warnings": ["not checked"]', self._execute_request('GET', '/api/locks?volume=/Volumes/Test'))
 
     def test_scan_failure_is_not_a_clean_result(self):
         with patch('safe_eject.get_disk_locks', side_effect=safe_eject.LockScanError('mock failure')):
@@ -336,20 +372,28 @@ class TestLockScanning(IsolatedTestCase):
 
 
 class TestTermination(IsolatedTestCase):
+    def setUp(self):
+        super().setUp()
+        for name, value in (('get_process_table', {99999: (1, '/opt/homebrew/bin/node')}), ('list_running_apps', [])):
+            patcher = patch('safe_eject.' + name, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
     def test_success_waits_for_exit(self):
         self.os_kill.side_effect = [None, None, ProcessLookupError()]
         with patch('safe_eject.time.sleep'):
-            success, _ = safe_eject.terminate_process(99999)
-        self.assertTrue(success)
+            result = safe_eject.terminate_process(99999)
+        self.assertTrue(result.success)
         self.assertEqual(self.os_kill.call_args_list[0].args, (99999, signal.SIGTERM))
         self.assertEqual(len(self.os_kill.call_args_list), 3)
 
     def test_timeout_does_not_report_termination(self):
         self.os_kill.side_effect = None
         with patch('safe_eject.time.monotonic', side_effect=[0, safe_eject.PROCESS_EXIT_TIMEOUT]), patch('safe_eject.time.sleep') as sleep:
-            success, message = safe_eject.terminate_process(99999, force=True)
-        self.assertFalse(success)
-        self.assertIn("didn't exit", message)
+            result = safe_eject.terminate_process(99999, force=True)
+        self.assertFalse(result.success)
+        self.assertIn("didn't exit", result.message)
+        self.assertEqual(result.reason, 'timeout')
         sleep.assert_not_called()
         self.assertEqual(self.os_kill.call_args_list[0].args, (99999, signal.SIGKILL))
 
@@ -375,14 +419,422 @@ class TestTermination(IsolatedTestCase):
     def test_bulk_counts_only_confirmed_exits(self):
         locks = [{'pid': 99999, 'name': 'node', 'is_system': False},
                  {'pid': 99998, 'name': 'mds', 'is_system': True}]
-        with patch('safe_eject.get_disk_locks', return_value=locks), patch('safe_eject.terminate_process', return_value=(False, 'timeout')) as terminate:
+        with patch('safe_eject.get_disk_locks', return_value=locks), patch('safe_eject.terminate_processes', return_value={
+                99999: safe_eject.QuitResult(False, 'too slow', 'timeout')}) as terminate:
             result = safe_eject.terminate_all_locks('/Volumes/Test')
         self.assertFalse(result['success'])
         self.assertEqual((result['killed_count'], result['failed_count'], result['skipped_count']), (0, 1, 1))
-        terminate.assert_called_once_with(99999, force=False)
+        self.assertEqual(result['failed'][0]['reason'], 'timeout')
+        terminate.assert_called_once_with([99999], force=False, started={99999: ''})
+
+
+class FakeRequest:
+    """Stands in for a QuitRequest that has, or hasn't, been answered."""
+
+    def __init__(self, code=None):
+        self.code = code
+        self.closed = False
+
+    def answer(self):
+        return self.code
+
+    def close(self):
+        self.closed = True
+
+
+class TestQuittingApps(IsolatedTestCase):
+    CURSOR = '/Applications/Cursor.app'
+    HELPER = CURSOR + '/Contents/Frameworks/Cursor Helper (Plugin).app/Contents/MacOS/Cursor Helper (Plugin)'
+    TABLE = {
+        600: (1, '/System/Applications/TextEdit.app/Contents/MacOS/TextEdit'),
+        700: (1, CURSOR + '/Contents/MacOS/Cursor'),
+        701: (700, HELPER),
+        702: (700, HELPER),
+        800: (1, '/opt/homebrew/bin/node'),
+    }
+    APPS = [safe_eject.RunningApp(600, 'TextEdit', '/System/Applications/TextEdit.app'),
+            safe_eject.RunningApp(700, 'Cursor', CURSOR),
+            # macOS lists some helpers as apps too; they still can't quit on their own
+            safe_eject.RunningApp(701, 'Cursor Helper (Plugin)', HELPER.split('/Contents/MacOS')[0])]
+
+    def close(self, pids, answers=None, exits=(), table=None, apps=APPS, **kwargs):
+        """Runs terminate_processes against fake processes; returns (results, asked, signals)."""
+        alive = set(self.TABLE if table is None else table) | set(pids)
+        signals, asked, clock = [], {}, [0.0]
+
+        def kill(pid, sig):
+            if pid not in alive:
+                raise ProcessLookupError()
+            if sig:
+                signals.append((pid, sig))
+                if pid in exits:
+                    alive.discard(pid)
+
+        def ask(pid):
+            asked[pid] = FakeRequest((answers or {}).get(pid))
+            if pid in exits:
+                alive.discard(pid)
+                # Helpers go away together with their app
+                alive.difference_update(p for p, (parent, _) in self.TABLE.items() if parent == pid)
+            return asked[pid]
+
+        self.os_kill.side_effect = kill
+        with patch('safe_eject.get_process_table', return_value=self.TABLE if table is None else table), \
+                patch('safe_eject.list_running_apps', return_value=apps), \
+                patch('safe_eject.QuitRequest', side_effect=ask), \
+                patch('safe_eject.time.monotonic', side_effect=lambda: clock[0]), \
+                patch('safe_eject.time.sleep', side_effect=lambda s: clock.__setitem__(0, clock[0] + s)):
+            return safe_eject.terminate_processes(pids, **kwargs), asked, signals
+
+    def test_an_app_is_asked_to_quit_and_gets_no_signal(self):
+        results, asked, signals = self.close([600], exits={600})
+        self.assertTrue(results[600].success)
+        self.assertEqual(list(asked), [600])
+        self.assertEqual(signals, [])
+
+    def test_a_command_line_tool_gets_sigterm(self):
+        results, asked, signals = self.close([800], exits={800})
+        self.assertTrue(results[800].success)
+        self.assertEqual((asked, signals), ({}, [(800, signal.SIGTERM)]))
+
+    def test_an_open_save_question_is_reported_and_never_forced(self):
+        results, asked, signals = self.close([600])
+        self.assertEqual((results[600].success, results[600].reason), (False, 'waiting'))
+        self.assertIn('TextEdit was asked to quit but is still open', results[600].message)
+        self.assertEqual(signals, [])
+        self.assertTrue(asked[600].closed)
+
+    def test_a_canceled_quit_is_reported_at_once(self):
+        results, _, signals = self.close([600], answers={600: safe_eject.APPLE_EVENT_CANCELED})
+        self.assertEqual(results[600].reason, 'waiting')
+        self.assertIn('canceled', results[600].message)
+        self.assertEqual(signals, [])
+
+    def test_a_denied_request_is_explained_and_never_becomes_a_signal(self):
+        for code in safe_eject.APPLE_EVENT_DENIED:
+            with self.subTest(code=code):
+                results, _, signals = self.close([600], answers={600: code})
+                self.assertEqual((results[600].success, results[600].reason), (False, 'refused'))
+                self.assertIn('Automation', results[600].message)
+                self.assertEqual(signals, [])
+
+    def test_helpers_lead_to_one_request_to_their_app(self):
+        results, asked, signals = self.close([701, 702], exits={700})
+        self.assertEqual(list(asked), [700])
+        self.assertEqual(signals, [])
+        self.assertEqual(results[701], (True, 'Cursor quit normally.', ''))
+        self.assertTrue(results[702].success)
+
+    def test_a_helper_left_behind_by_its_app_gets_sigterm(self):
+        # An XPC-style helper with launchd as its parent
+        table = {700: (1, self.CURSOR + '/Contents/MacOS/Cursor'), 703: (1, self.HELPER)}
+        results, asked, signals = self.close([703], exits={700, 703}, table=table)
+        self.assertEqual(list(asked), [700])
+        self.assertEqual(signals, [(703, signal.SIGTERM)])
+        self.assertTrue(results[703].success)
+
+    def test_an_unclear_owner_is_not_guessed(self):
+        table = {700: (1, self.CURSOR + '/Contents/MacOS/Cursor'), 710: (1, self.CURSOR + '/Contents/MacOS/Cursor'),
+                 703: (1, self.HELPER)}
+        apps = [safe_eject.RunningApp(pid, 'Cursor', self.CURSOR) for pid in (700, 710)]
+        results, asked, signals = self.close([703], table=table, apps=apps)
+        self.assertEqual(results[703].reason, 'refused')
+        self.assertEqual((asked, signals), ({}, []))
+
+    def test_without_an_app_list_only_plain_tools_get_a_signal(self):
+        table = {**self.TABLE, 900: (1, '/opt/homebrew/Cellar/python/Python.framework/Versions/3.13/Resources/'
+                                         'Python.app/Contents/MacOS/Python')}
+        results, asked, signals = self.close([600, 800, 900], exits={800, 900}, table=table, apps=None)
+        self.assertEqual(results[600].reason, 'refused')
+        self.assertEqual(asked, {})
+        self.assertEqual(signals, [(800, signal.SIGTERM), (900, signal.SIGTERM)])
+
+    def test_the_app_safeeject_runs_in_is_not_asked(self):
+        table = {**self.TABLE, os.getpid(): (800, 'python3'), 800: (700, '-zsh')}
+        results, asked, signals = self.close([701], table=table)
+        self.assertEqual(results[701].reason, 'refused')
+        self.assertIn('running inside Cursor', results[701].message)
+        self.assertEqual((asked, signals), ({}, []))
+
+    def test_macos_services_and_tools_inside_apps_are_not_treated_as_apps(self):
+        table = {500: (1, '/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder'),
+                 501: (1, '/Applications/Xcode.app/Contents/Developer/usr/bin/git'),
+                 502: (1, '/Applications/Xcode.app/Contents/MacOS/Xcode')}
+        apps = [safe_eject.RunningApp(500, 'Finder', '/System/Library/CoreServices/Finder.app'),
+                safe_eject.RunningApp(502, 'Xcode', '/Applications/Xcode.app')]
+        _, asked, signals = self.close([500, 501], exits={500, 501}, table=table, apps=apps)
+        self.assertEqual(asked, {})
+        self.assertEqual(signals, [(500, signal.SIGTERM), (501, signal.SIGTERM)])
+
+    def test_path_finder_is_asked_like_any_app(self):
+        table = {610: (1, '/Applications/Path Finder.app/Contents/MacOS/Path Finder')}
+        apps = [safe_eject.RunningApp(610, 'Path Finder', '/Applications/Path Finder.app')]
+        _, asked, signals = self.close([610], exits={610}, table=table, apps=apps)
+        self.assertEqual((list(asked), signals), ([610], []))
+
+    def test_a_pid_that_belongs_to_another_program_now_gets_nothing(self):
+        cases = [({800: 'Tue', 600: 'Tue'}, False, 'changed'), ({}, True, ''), (None, False, 'refused')]
+        for running, success, reason in cases:
+            for force in (False, True):
+                with self.subTest(running=running, force=force), \
+                        patch('safe_eject.process_start_times', return_value=running):
+                    results, asked, signals = self.close([800, 600], force=force, started={800: 'Mon', 600: 'Mon'})
+                self.assertEqual((asked, signals), ({}, []))
+                self.assertEqual({(r.success, r.reason) for r in results.values()}, {(success, reason)})
+        with patch('safe_eject.process_start_times', return_value={800: 'Mon', 600: 'Mon'}):
+            _, asked, signals = self.close([800, 600], exits={800, 600}, started={800: 'Mon', 600: ''})
+        # An unknown start time isn't a match either
+        self.assertEqual((asked, signals), ({}, [(800, signal.SIGTERM)]))
+
+    def test_start_times_are_parsed(self):
+        self.subprocess_run.side_effect = None
+        self.subprocess_run.return_value = subprocess.CompletedProcess([], 1, '  503 Mon Jan  5 10:00:00 2026    \n', '')
+        self.assertEqual(safe_eject.process_start_times([503, 504]), {503: 'Mon Jan 5 10:00:00 2026'})
+        self.assertEqual(self.subprocess_run.call_args.kwargs['env']['LC_ALL'], 'C')
+        self.subprocess_run.return_value = subprocess.CompletedProcess([], 1, '', 'ps: failure')
+        self.assertIsNone(safe_eject.process_start_times([503]))
+        self.subprocess_run.side_effect = PermissionError('mock')
+        self.assertIsNone(safe_eject.process_start_times([503]))
+
+    def test_force_skips_the_question(self):
+        results, asked, signals = self.close([600], exits={600}, force=True)
+        self.assertTrue(results[600].success)
+        self.assertEqual((asked, signals), ({}, [(600, signal.SIGKILL)]))
+
+    def test_everything_is_asked_before_waiting(self):
+        results, asked, signals = self.close([600, 701, 800])
+        self.assertEqual(sorted(asked), [600, 700])
+        self.assertEqual(signals, [(800, signal.SIGTERM)])
+        self.assertEqual({pid: r.reason for pid, r in results.items()},
+                         {600: 'waiting', 701: 'waiting', 800: 'timeout'})
+
+    def test_a_request_reads_its_answer_once_and_closes_only_the_messenger(self):
+        for output, code, expected in (('-128\n', 0, -128), ('0\n', 0, 0), ('', 1, safe_eject.APPLE_EVENT_FAILED)):
+            with self.subTest(output=output):
+                self.subprocess_Popen.side_effect = None
+                process = self.subprocess_Popen.return_value = Mock()
+                process.poll.return_value = code
+                # A real pipe can be read only once
+                process.communicate.side_effect = [(output, None)]
+                request = safe_eject.QuitRequest(600)
+                self.assertEqual([request.answer(), request.answer()], [expected, expected])
+                request.close()
+                process.kill.assert_not_called()
+        process = self.subprocess_Popen.return_value = Mock()
+        process.poll.return_value = None
+        request = safe_eject.QuitRequest(600)
+        self.assertIsNone(request.answer())
+        request.close()
+        process.kill.assert_called_once()
+        self.os_kill.assert_not_called()
+
+    def test_app_list_is_parsed_and_an_empty_one_is_not_trusted(self):
+        rows = [[1, '0', '/System/Library/CoreServices/Finder.app', 'Finder'], [2, '1', '/Applications/Menu.app', 'Menu'],
+                [3, '1', '/System/X.xpc', 'Web Content'], [4, '2', '/Applications/Daemon.app', 'Daemon'],
+                [5, '0', '', 'qemu-system-aarch64']]
+        self.subprocess_run.side_effect = None
+        self.subprocess_run.return_value = subprocess.CompletedProcess([], 0, json.dumps(rows), '')
+        self.assertEqual([app.pid for app in safe_eject.list_running_apps()], [1, 2, 5])
+        for output in ('[]', '', json.dumps(rows[1:4])):
+            self.subprocess_run.return_value = subprocess.CompletedProcess([], 0, output, '')
+            with self.subTest(output=output):
+                self.assertIsNone(safe_eject.list_running_apps())
+
+
+class TestUnfinishedWork(IsolatedTestCase):
+    """Copies, backups, virtual machines and attached disk images."""
+
+    def test_work_is_its_own_category(self):
+        cases = {'cp': 'copy', 'mv': 'copy', 'rsync': 'copy', 'ditto': 'copy', 'tar': 'copy', 'dd': 'copy',
+                 'hdiutil': 'copy', 'backupd': 'copy', 'Archive Utility': 'copy',
+                 'com.apple.Virtualization.VirtualMachine': 'vm', 'qemu-system-aarch64': 'vm', 'vmware-vmx': 'vm',
+                 'prl_vm_app': 'vm', 'VirtualBoxVM': 'vm', 'VBoxHeadless': 'vm', 'QEMULauncher': 'vm'}
+        for name, expected in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual(safe_eject.classify_process(name, 5000), (expected, safe_eject.CATEGORY_LABELS[expected], False))
+        # backupd can start early enough to get a low PID
+        self.assertEqual(safe_eject.classify_process('backupd', 90)[0], 'copy')
+
+    def test_similar_names_stay_ordinary(self):
+        for name in ('ChatGPT', 'Star Walk', 'mvn', 'Adder', 'Zipcar', 'Tar Heel', 'Paxton', 'cpuminer',
+                     'VirtualBox', 'Virtual Desktop', 'backupd-helper'):
+            with self.subTest(name=name):
+                self.assertNotIn(safe_eject.classify_process(name, 5000)[0], safe_eject.WORK_CATEGORIES)
+
+    @staticmethod
+    def lock(pid, name, executable=''):
+        category, label, is_system = safe_eject.classify_process(name, pid)
+        return {'pid': pid, 'name': name, 'executable': executable, 'category_id': category, 'category_label': label,
+                'is_system': is_system, 'started': 'Mon', 'can_quit': True, 'runs_work': None, 'mounts': []}
+
+    def test_bulk_close_leaves_work_and_its_owners_running(self):
+        table = {500: (1, '/Applications/iTerm.app/Contents/MacOS/iTerm2'), 501: (500, '-zsh'), 502: (501, 'rsync'),
+                 503: (1, '/opt/homebrew/bin/node')}
+        locks = [self.lock(500, 'iTerm2', table[500][1]), self.lock(501, 'zsh'), self.lock(502, 'rsync'),
+                 self.lock(503, 'node')]
+        safe_eject.mark_work_owners(locks, table)
+        for force in (False, True):
+            with self.subTest(force=force), patch('safe_eject.get_disk_locks', return_value=locks), \
+                    patch('safe_eject.terminate_processes', return_value={503: safe_eject.QuitResult(True, 'ok')}) as close:
+                result = safe_eject.terminate_all_locks('/Volumes/Test', force=force)
+            close.assert_called_once_with([503], force=force, started={503: 'Mon'})
+            self.assertFalse(result['success'])
+            self.assertEqual((result['killed_count'], result['failed_count']), (1, 0))
+            self.assertEqual([item['pid'] for item in result['held']], [500, 501, 502])
+            self.assertIn('is running rsync', result['held'][0]['reason'])
+            self.assertIn('still copying', result['held'][2]['reason'])
+
+    def test_a_force_quit_can_be_limited_to_what_was_asked_before(self):
+        locks = [self.lock(503, 'node'), self.lock(600, 'TextEdit')]
+        with patch('safe_eject.get_disk_locks', return_value=locks), \
+                patch('safe_eject.terminate_processes', return_value={503: safe_eject.QuitResult(True, 'ok')}) as close:
+            result = safe_eject.terminate_all_locks('/Volumes/Test', force=True, only={503: 'Mon'})
+            close.assert_called_once_with([503], force=True, started={503: 'Mon'})
+            self.assertEqual(result['unapproved'], [{'pid': 600, 'name': 'TextEdit'}])
+            self.assertFalse(result['success'])
+            # The same PID, but not the process that was approved
+            close.reset_mock()
+            self.assertEqual(safe_eject.terminate_all_locks('/Volumes/Test', only={503: 'Sun'})['unapproved_count'], 2)
+            close.assert_not_called()
+
+    def test_an_app_running_a_vm_inside_its_bundle_is_left_alone(self):
+        app = '/Applications/VMware Fusion.app/Contents/'
+        table = {510: (1, app + 'MacOS/VMware Fusion'), 511: (1, app + 'Library/vmware-vmx')}
+        locks = [self.lock(510, 'VMware Fusion', table[510][1]), self.lock(511, 'vmware-vmx', table[511][1])]
+        safe_eject.mark_work_owners(locks, table)
+        self.assertEqual(locks[0]['runs_work'], 'vmware-vmx')
+
+    def test_eject_stops_with_an_explanation(self):
+        with patch('safe_eject.os.path.ismount', return_value=True), \
+                patch('safe_eject.get_disk_locks', return_value=[self.lock(502, 'rsync')]):
+            result = safe_eject.safe_eject_volume('/Volumes/Test')
+        self.assertEqual((result['success'], result['stage']), (False, 'work_in_progress'))
+        self.assertIn('rsync (PID 502) is still copying', result['message'])
+        self.subprocess_run.assert_not_called()
+
+    def scan(self, images=(), backup=None, lsof='', broken=(), **table):
+        def command(args, **kwargs):
+            if args[0] in broken:
+                return subprocess.CompletedProcess(args, 1, b'', b'failure')
+            if args[0] == 'ps':
+                return subprocess.CompletedProcess(args, 0, ''.join(f'{pid} Mon Jan  5 10:00:00 2026\n'
+                                                                    for pid in args[-1].split(',')), '')
+            if args[0] == 'lsof':
+                return subprocess.CompletedProcess(args, 0 if lsof else 1, lsof, '')
+            if args[:2] == ['hdiutil', 'info']:
+                return subprocess.CompletedProcess(args, 0, plistlib.dumps({'images': list(images)}))
+            if args[:2] == ['tmutil', 'status']:
+                return subprocess.CompletedProcess(args, 0, plistlib.dumps(backup or {'Running': False}))
+            raise AssertionError('Unexpected command: ' + repr(args))
+
+        self.subprocess_run.side_effect = command
+        self.os_kill.side_effect = None
+        with patch('safe_eject.os.path.exists', return_value=True), patch('safe_eject.get_process_table', return_value={
+                412: (1, '/System/Library/CoreServices/TimeMachine/backupd'), **{int(k[1:]): v for k, v in table.items()}}):
+            return safe_eject.get_disk_locks('/Volumes/Test')
+
+    def test_attached_images_are_found_even_when_lsof_shows_nothing(self):
+        images = [{'image-path': '/Volumes/Test/vault.dmg', 'hdid-pid': 7885, 'owner-uid': 0,
+                   'system-entities': [{'dev-entry': '/dev/disk14'}, {'mount-point': '/Volumes/Vault'}]},
+                  {'image-path': '/Volumes/Test 2/other.dmg', 'hdid-pid': 7886}, {'hdid-pid': 1}]
+        # An older helper that lsof does show must not be listed twice
+        for lsof in ('', 'p7885\ncdiskimages-helper\nu0\nf3\ntREG\nn/Volumes/Test/vault.dmg\n'):
+            with self.subTest(lsof=lsof):
+                locks = self.scan(images, lsof=lsof)
+                self.assertEqual([(l['pid'], l['name'], l['category_id'], l['can_quit']) for l in locks],
+                                 [(7885, 'vault.dmg', 'image', False)])
+                self.assertIn("Eject 'Vault' first", safe_eject.work_message(locks[0]))
+
+    def test_when_images_cannot_be_checked_the_scan_says_so(self):
+        helper = 'p7885\ncdiskimages-helper\nu0\nf3\ntREG\nn/Volumes/Test/vault.dmg\n'
+        locks = self.scan(lsof=helper, broken=('hdiutil',))
+        self.assertEqual([(l['pid'], l['category_id'], l['can_quit']) for l in locks], [(7885, 'image', False)])
+        self.assertIn('Eject it in Finder', locks[0]['advice'])
+        self.assertIn('attached disk images', locks.warnings[0])
+        locks = self.scan(broken=('hdiutil', 'tmutil'))
+        self.assertEqual((locks, len(locks.warnings)), ([], 2))
+        self.assertEqual(self.scan().warnings, [])
+        self.assertEqual(safe_eject.classify_process('diskimagesiod', 7886)[0], 'image')
+
+    def test_a_scan_records_when_each_process_started(self):
+        locks = self.scan(lsof='p503\ncnode\nu0\nf3\ntREG\nn/Volumes/Test/a\n')
+        self.assertEqual(locks[0]['started'], 'Mon Jan 5 10:00:00 2026')
+        locks = self.scan(lsof='p503\ncnode\nu0\nf3\ntREG\nn/Volumes/Test/a\n', broken=('ps',))
+        self.assertEqual(locks[0]['started'], '')
+
+    def test_known_virtual_machine_programs_are_left_alone_while_one_runs(self):
+        vm = self.lock(520, 'com.apple.Virtualization.VirtualMachine')
+        names = ('limactl', 'UTM', 'tart', 'com.docker.backend', 'node')
+        for work, expected in (([vm], ['limactl', 'UTM', 'tart', 'com.docker.backend']), ([], []),
+                               ([self.lock(502, 'rsync')], [])):
+            locks = [self.lock(530 + i, name) for i, name in enumerate(names)] + work
+            safe_eject.mark_work_owners(locks, {})
+            with self.subTest(work=len(work)):
+                self.assertEqual([l['name'] for l in locks if l['runs_work']], expected)
+        self.assertIn('may be running a virtual machine', safe_eject.owner_message(
+            {**vm, 'name': 'UTM', 'runs_work': safe_eject.A_VIRTUAL_MACHINE}))
+
+    def test_a_running_time_machine_backup_counts_as_a_copy(self):
+        running = {'Running': True, 'BackupPhase': 'Copying', 'DestinationMountPoint': '/Volumes/Test'}
+        locks = self.scan(backup=running)
+        self.assertEqual([(l['pid'], l['name'], l['category_id']) for l in locks], [(412, 'Time Machine', 'copy')])
+        for other in ({**running, 'DestinationMountPoint': '/Volumes/Other'}, {**running, 'Running': False}):
+            with self.subTest(other=other):
+                self.assertEqual(self.scan(backup=other), [])
 
 
 class TestEjection(IsolatedTestCase):
+    OTHERS = []
+
+    def setUp(self):
+        super().setUp()
+        patcher = patch('safe_eject.volumes_on_same_disk', side_effect=lambda path: self.OTHERS)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def failed_eject(self, unmount_code=0, mounted=lambda path: True):
+        def command(args, **kwargs):
+            if args == ['sync']:
+                return subprocess.CompletedProcess(args, 0)
+            if args[:2] == ['diskutil', 'eject']:
+                return subprocess.CompletedProcess(args, 1, '', 'Unmount was dissented')
+            if args[:2] == ['diskutil', 'unmount']:
+                return subprocess.CompletedProcess(args, unmount_code, '', '')
+            raise AssertionError('Unexpected command: ' + repr(args))
+
+        self.subprocess_run.side_effect = command
+        with patch('safe_eject.os.path.ismount', side_effect=mounted), patch('safe_eject.get_disk_locks', return_value=[]):
+            return safe_eject.safe_eject_volume('/Volumes/Test')
+
+    def test_an_unmount_is_not_an_eject(self):
+        self.OTHERS = ['/Volumes/Photos', '/Volumes/Gone']
+        result = self.failed_eject(mounted=lambda path: path != '/Volumes/Gone')
+        self.assertEqual((result['success'], result['stage']), (False, 'unmounted_only'))
+        self.assertIn("Don't unplug the cable", result['message'])
+        self.assertIn("'Photos'", result['message'])
+        self.assertNotIn('Gone', result['message'])
+        self.assertEqual(result['detail'], 'Unmount was dissented')
+
+    def test_a_failed_eject_that_already_unmounted_the_volume_is_a_warning_too(self):
+        checks = iter([True, False])
+        result = self.failed_eject(mounted=lambda path: next(checks))
+        self.assertEqual(result['stage'], 'unmounted_only')
+        self.assertIn('shut down the Mac', result['message'])
+        self.assertNotIn(['diskutil', 'unmount', '/Volumes/Test'], [c.args[0] for c in self.subprocess_run.call_args_list])
+
+    def test_a_disk_that_stays_mounted_is_a_plain_failure(self):
+        result = self.failed_eject(unmount_code=1)
+        self.assertEqual((result['success'], result['stage']), (False, 'eject_failed'))
+        self.assertIn('dissented', result['message'])
+
+    def test_the_notification_warns_too(self):
+        for result, title in (({'success': True, 'message': 'm'}, 'SafeEject'),
+                              ({'success': False, 'stage': 'unmounted_only', 'message': 'm'}, "Don't unplug the disk yet")):
+            with self.subTest(title=title), patch('safe_eject.safe_eject_volume', return_value=result), \
+                    patch('safe_eject.notify') as notify:
+                safe_eject.LiveBackend().eject('/Volumes/Test')
+                notify.assert_called_once_with(title, 'm')
+
     def test_invalid_targets_do_not_run_disk_commands(self):
         for path in ('/', '/Volumes/Missing'):
             with patch('safe_eject.os.path.ismount', return_value=False):
@@ -422,6 +874,23 @@ class TestEjection(IsolatedTestCase):
             result = safe_eject.safe_eject_volume('/Volumes/Test')
         self.assertFalse(result['success'])
         self.assertEqual(len(self.subprocess_run.call_args_list), 1)
+
+
+class TestVolumesOnSameDisk(IsolatedTestCase):
+    def test_partitions_and_apfs_volumes_of_one_disk_are_grouped(self):
+        disks = [{'DeviceIdentifier': 'disk4', 'Partitions': [{'DeviceIdentifier': 'disk4s1', 'MountPoint': '/Volumes/FAT'},
+                                                              {'DeviceIdentifier': 'disk4s2'}]},
+                 {'DeviceIdentifier': 'disk5', 'APFSPhysicalStores': [{'DeviceIdentifier': 'disk4s2'}], 'Partitions': [],
+                  'APFSVolumes': [{'DeviceIdentifier': 'disk5s1', 'MountPoint': '/Volumes/A'},
+                                  {'DeviceIdentifier': 'disk5s2', 'MountPoint': '/Volumes/B'}]},
+                 {'DeviceIdentifier': 'disk40', 'MountPoint': '/Volumes/Other'}]
+        self.subprocess_run.side_effect = None
+        self.subprocess_run.return_value = subprocess.CompletedProcess(
+            [], 0, plistlib.dumps({'AllDisksAndPartitions': disks}))
+        self.assertEqual(safe_eject.volumes_on_same_disk('/Volumes/A'), ['/Volumes/B', '/Volumes/FAT'])
+        self.assertEqual(safe_eject.volumes_on_same_disk('/Volumes/Other'), [])
+        self.subprocess_run.side_effect = FileNotFoundError('mock')
+        self.assertEqual(safe_eject.volumes_on_same_disk('/Volumes/A'), [])
 
 
 class TestSpotlightAndFinder(IsolatedTestCase):
@@ -483,6 +952,17 @@ class TestDemoBackend(IsolatedTestCase):
         self.assertNotIn(volume, [v['mount_point'] for v in demo.volumes()])
         self.assertFalse(demo.eject('/')['success'])
 
+    def test_a_running_copy_stops_the_eject_until_it_is_quit_by_itself(self):
+        demo = safe_eject.DemoBackend()
+        volume = '/Volumes/Archive'
+        result = demo.kill_all(volume, force=True, include_system=False)
+        self.assertEqual((result['success'], result['held_count'], result['killed_count']), (False, 1, 0))
+        blocked = demo.eject(volume)
+        self.assertEqual(blocked['stage'], 'work_in_progress')
+        self.assertIn('still copying', blocked['remaining_locks'][0]['advice'])
+        self.assertTrue(demo.kill(result['held'][0]['pid'], force=False).success)
+        self.assertTrue(demo.eject(volume)['success'])
+
 
 class TestCli(IsolatedTestCase):
     def args(self, **values):
@@ -506,6 +986,49 @@ class TestCli(IsolatedTestCase):
                 patch('safe_eject.safe_eject_volume', return_value={'success': False, 'message': 'busy'}), \
                 patch('sys.stdout', io.StringIO()):
             self.assertEqual(safe_eject.run_cli(self.args(eject='/Volumes/Test')), 1)
+
+    def test_unmounted_only_returns_nonzero_and_warns(self):
+        result = safe_eject.unmounted_only('/Volumes/Test', ['/Volumes/Photos'], 'dissented')
+        with patch('safe_eject.get_disk_locks', return_value=[]), patch('safe_eject.notify') as notify, \
+                patch('safe_eject.safe_eject_volume', return_value=result), patch('sys.stdout', io.StringIO()) as out:
+            self.assertEqual(safe_eject.run_cli(self.args(eject='/Volumes/Test')), 1)
+        self.assertIn("Don't unplug the cable yet", out.getvalue())
+        self.assertIn("'Photos'", out.getvalue())
+        notify.assert_called_once()
+
+    def test_kill_all_names_what_is_still_open(self):
+        lock = {'pid': 600, 'name': 'TextEdit', 'user': 'me', 'category_label': 'App', 'category_id': 'app',
+                'origin': {}, 'file_count': 0, 'files': []}
+        result = {'success': False, 'killed_count': 0, 'skipped_count': 0, 'failed_count': 1, 'held_count': 1,
+                  'failed': [{'pid': 600, 'name': 'TextEdit', 'error': 'It may be asking to save.'}],
+                  'held': [{'pid': 502, 'name': 'rsync', 'reason': 'rsync is still copying.'}],
+                  'unapproved': [{'pid': 7, 'name': 'node'}]}
+        with patch('safe_eject.get_disk_locks', return_value=[lock]), patch('sys.stdout', io.StringIO()) as out, \
+                patch('safe_eject.terminate_all_locks', return_value=result):
+            self.assertEqual(safe_eject.run_cli(self.args(kill_all='/Volumes/Test', yes=True)), 1)
+        self.assertIn('Not closed: TextEdit (PID 600). It may be asking to save.', out.getvalue())
+        self.assertIn('Left running: rsync is still copying.', out.getvalue())
+        self.assertIn('node (PID 7) started using the disk after you were asked', out.getvalue())
+
+    def test_the_question_names_a_force_quit_and_covers_only_what_was_listed(self):
+        lock = {'pid': 600, 'name': 'TextEdit', 'user': 'me', 'category_label': 'App', 'category_id': 'app',
+                'started': 'Mon', 'origin': {}, 'file_count': 0, 'files': []}
+        result = {'success': True, 'killed_count': 1, 'skipped_count': 0, 'failed_count': 0, 'held_count': 0,
+                  'failed': [], 'held': [], 'unapproved': []}
+        for force, expected in ((True, 'Unsaved work in them will be lost'), (False, 'Close these processes?')):
+            with self.subTest(force=force), patch('safe_eject.get_disk_locks', return_value=[lock]), \
+                    patch('safe_eject.confirm', return_value=True) as confirm, patch('sys.stdout', io.StringIO()), \
+                    patch('safe_eject.terminate_all_locks', return_value=result) as close:
+                self.assertEqual(safe_eject.run_cli(self.args(kill_all='/Volumes/Test', force=force)), 0)
+                self.assertIn(expected, confirm.call_args.args[0])
+                close.assert_called_once_with('/Volumes/Test', force=force, only={600: 'Mon'})
+
+    def test_an_incomplete_check_is_not_called_safe(self):
+        with patch('safe_eject.get_disk_locks', return_value=safe_eject.LockList(warnings=['Not checked.'])), \
+                patch('sys.stdout', io.StringIO()) as out:
+            safe_eject.run_cli(self.args(scan='/Volumes/Test'))
+        self.assertIn('! Not checked.', out.getvalue())
+        self.assertNotIn('safe to eject', out.getvalue())
 
 
 if __name__ == "__main__":

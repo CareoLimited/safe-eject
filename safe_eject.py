@@ -20,18 +20,20 @@ import time
 import webbrowser
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from pathlib import Path
-from typing import Optional, Union
+from typing import Callable, NamedTuple, Optional, Union
 from urllib.parse import urlparse, parse_qs
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 BASE_DIR = Path(__file__).resolve().parent
 WEB_DIR = BASE_DIR / "web"
 
 SCAN_TIMEOUT = 10
 PROCESS_EXIT_TIMEOUT = 3
+# Apps get longer: they may have to save and close many windows first
+APP_QUIT_TIMEOUT = 10
 ADMIN_PROMPT_TIMEOUT = 120
-MAX_REQUEST_BYTES = 16 * 1024
+MAX_REQUEST_BYTES = 64 * 1024
 MAX_FILES_PER_PROCESS = 50
 # The API can terminate processes, so the server only ever binds to loopback.
 LOCAL_HOST = "127.0.0.1"
@@ -39,6 +41,25 @@ LOCAL_HOST = "127.0.0.1"
 
 class LockScanError(RuntimeError):
     """The scan did not complete; it must never be read as an empty lock list."""
+
+
+class LockList(list):
+    """The locks a scan found, plus what the scan couldn't check."""
+
+    def __init__(self, locks=(), warnings=()):
+        super().__init__(locks)
+        self.warnings = list(warnings)
+
+
+class QuitResult(NamedTuple):
+    """
+    How a quit request ended. The reason tells failures apart:
+    "timeout" ignored the signal, "waiting" is an app that was asked and is still
+    open, "refused" and "changed" were never asked, "not_allowed" needs more rights.
+    """
+    success: bool
+    message: str
+    reason: str = ""
 
 
 # Keywords used to group processes by name
@@ -59,6 +80,24 @@ SYSTEM_PROCESSES = {
     "finder", "quicklook", "diskarbitrationd", "kernel_task", "launchd",
     "coreservicesd", "securityd", "distnoted", "cfprefsd", "spotlight"
 }
+# Work that must not be cut short. These are matched as whole names: "cp" or "tar"
+# somewhere in an app's name says nothing about what the app is doing.
+COPY_PROCESSES = {
+    "cp", "mv", "gcp", "gmv", "dd", "gdd", "rsync", "openrsync", "ditto", "tar", "bsdtar", "gtar",
+    "cpio", "pax", "scp", "sftp", "zip", "unzip", "7z", "7za", "7zz", "hdiutil", "asr",
+    "rclone", "restic", "borg", "backupd", "desktopserviceshelper", "archive utility"
+}
+VM_PROCESSES = {
+    "com.apple.virtualization.virtualmachine", "vmware-vmx", "prl_vm_app", "virtualboxvm",
+    "vboxheadless", "qemulauncher", "hyperkit", "com.docker.hyperkit", "vfkit", "krunkit"
+}
+VM_PREFIXES = ("qemu-system-",)
+# Programs that run virtual machines through a macOS service, which doesn't say whose
+# virtual machine it is. While one is running, any of these may be the owner.
+VM_HOSTS = {"utm", "limactl", "tart", "com.docker.backend"}
+A_VIRTUAL_MACHINE = "a virtual machine"
+# The processes behind attached disk images
+IMAGE_PROCESSES = {"diskimages-helper", "diskimagesiod"}
 IGNORED_COMMANDS = {"lsof", "fuser", "safe_eject"}
 # Ancestors that say nothing about who really started a process
 LAUNCHER_PROCESSES = {"zsh", "bash", "fish", "sh", "login", "sudo", "tmux", "screen", "launchd"}
@@ -69,13 +108,25 @@ CATEGORY_LABELS = {
     "terminal": "Terminal",
     "system": "macOS service",
     "app": "App",
+    "copy": "Copy or backup",
+    "vm": "Virtual machine",
+    "image": "Disk image",
 }
+# Never closed in bulk, and never ejected over
+WORK_CATEGORIES = {"copy", "vm", "image"}
+# Unfinished work comes first, then AI agents and dev tools; macOS services come last
+CATEGORY_ORDER = {c: i for i, c in enumerate(("copy", "vm", "image", "ai", "dev", "terminal", "app", "system"))}
 
 DATABASE_SUFFIXES = ("-wal", "-shm", "-journal", ".db", ".sqlite", ".sqlite3")
 CODE_SUFFIXES = (".dylib", ".so", ".node", ".bundle")
 APP_BUNDLE_RE = re.compile(r"/([^/]+)\.app/")
+# Programs that come with macOS live here; "Path Finder" or "SpotlightX" don't
+MACOS_PATHS = ("/System/", "/usr/", "/sbin/", "/bin/")
 # Apps people open themselves live here; other bundles are tools shipped as .app
 INSTALLED_APP_RE = re.compile(r"^(/System/|(/Users/[^/]+)?/Applications/)")
+# Where an app keeps the helpers that are part of it. Other folders, like Xcode's
+# Contents/Developer, hold separate tools, and login items are apps of their own.
+APP_HELPER_RE = re.compile(r"Contents/(MacOS|Frameworks|PlugIns|XPCServices|Helpers|Library(?!/LoginItems/))/")
 VERSION_RE = re.compile(r"\d+(\.\d+)+")
 
 
@@ -88,13 +139,21 @@ def _matches_keyword(lowered: str, keyword: str) -> bool:
     return re.search(r"(?<![a-z0-9])" + re.escape(keyword) + end, lowered) is not None
 
 
-def classify_process(name: str, pid: int) -> tuple[str, str, bool]:
+def classify_process(name: str, pid: int, executable: str = "") -> tuple[str, str, bool]:
     """
-    Groups a process by its name.
+    Groups a process by its name. A full path, when there is one, has to agree
+    before something counts as a part of macOS.
     Returns: (category_id, category_label, is_system)
     """
     lowered = name.lower()
-    if pid <= 100 or any(_matches_keyword(lowered, k) for k in SYSTEM_PROCESSES):
+    if lowered in COPY_PROCESSES:
+        return "copy", CATEGORY_LABELS["copy"], False
+    if lowered in VM_PROCESSES or lowered.startswith(VM_PREFIXES):
+        return "vm", CATEGORY_LABELS["vm"], False
+    if lowered in IMAGE_PROCESSES:
+        return "image", CATEGORY_LABELS["image"], False
+    may_be_macos = not executable.startswith("/") or executable.startswith(MACOS_PATHS)
+    if may_be_macos and (pid <= 100 or any(_matches_keyword(lowered, k) for k in SYSTEM_PROCESSES)):
         return "system", CATEGORY_LABELS["system"], True
 
     for category, keywords in (("ai", AI_PROCESSES), ("dev", DEV_PROCESSES), ("terminal", TERMINAL_PROCESSES)):
@@ -136,6 +195,30 @@ def get_process_table() -> dict[int, tuple[int, str]]:
     return table
 
 
+def process_start_times(pids: list[int]) -> Optional[dict[int, str]]:
+    """
+    Maps the PIDs that are running to their start time. macOS hands PIDs out again,
+    so only PID and start time together name a process. None when ps doesn't answer.
+    """
+    if not pids:
+        return {}
+    try:
+        # The C locale keeps the format the same between two scans
+        res = subprocess.run(["ps", "-o", "pid=,lstart=", "-p", ",".join(map(str, pids))], capture_output=True,
+                             text=True, env={**os.environ, "LC_ALL": "C"}, timeout=SCAN_TIMEOUT)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    # ps exits with 1 when some of the PIDs are gone, which is an answer too
+    if res.returncode not in (0, 1) or res.stderr.strip():
+        return None
+    found = {}
+    for line in res.stdout.splitlines():
+        pid, _, started = line.strip().partition(" ")
+        if pid.isdigit():
+            found[int(pid)] = " ".join(started.split())
+    return found
+
+
 def describe_origin(pid: int, table: dict[int, tuple[int, str]]) -> dict:
     """
     Finds the app a process belongs to and the program that started it, so the
@@ -167,6 +250,42 @@ def describe_origin(pid: int, table: dict[int, tuple[int, str]]) -> dict:
     if own_bundle:
         origin["app"], origin["own_app"] = own_bundle, True
     return origin
+
+
+def app_bundle_path(executable: str) -> Optional[str]:
+    """Returns the path of the outermost .app bundle an executable belongs to, if any."""
+    match = APP_BUNDLE_RE.search(executable)
+    return executable[:match.end() - 1] if match else None
+
+
+def ancestors(pid: int, table: dict[int, tuple[int, str]]) -> list[int]:
+    """Lists the parents of a process, the closest one first."""
+    found = []
+    current = table.get(pid, (0, ""))[0]
+    while current > 1 and current != pid and current not in found:
+        found.append(current)
+        current = table.get(current, (0, ""))[0]
+    return found
+
+
+def main_app_pid(pid: int, table: dict[int, tuple[int, str]]) -> Optional[int]:
+    """
+    Finds the process to ask when an app has to quit: "Cursor Helper (Plugin)"
+    leads to Cursor. Returns None for processes that aren't part of an app.
+    """
+    executable = table.get(pid, (0, ""))[1]
+    bundle = app_bundle_path(executable)
+    if not bundle or not APP_HELPER_RE.match(executable[len(bundle) + 1:]):
+        return None
+    main_dir = bundle + "/Contents/MacOS"
+    # With several copies of an app open, the parents tell which one this belongs to
+    for candidate in reversed(ancestors(pid, table)):
+        if os.path.dirname(table.get(candidate, (0, ""))[1]) == main_dir:
+            return candidate
+    if os.path.dirname(executable) == main_dir:
+        return pid
+    running = [p for p, (_, path) in table.items() if os.path.dirname(path) == main_dir]
+    return running[0] if len(running) == 1 else None
 
 
 def lock_kind(fd: str, file_type: str, path: str, executable: str = "") -> str:
@@ -335,7 +454,7 @@ def list_all_volumes() -> list[dict]:
     return volumes
 
 
-def get_disk_locks(volume_path: str) -> list[dict]:
+def get_disk_locks(volume_path: str) -> LockList:
     """
     Finds every process holding files on the given volume, and how it holds them.
     Scans with lsof; raises LockScanError when the command fails or is incomplete.
@@ -411,9 +530,23 @@ def get_disk_locks(volume_path: str) -> list[dict]:
         raise LockScanError(f"The lock scan couldn't finish: {e}") from e
 
     table = get_process_table() if processes else {}
-    results = []
+    # The system disk is never ejected, so nobody needs to finish anything on it
+    images = [] if norm_path == "/" else attached_image_locks(norm_path)
+    backups = [] if norm_path == "/" else time_machine_locks(norm_path, table)
+    warnings = []
+    if images is None:
+        warnings.append("Couldn't check for attached disk images. Look for them in Finder before you eject.")
+    if backups is None:
+        warnings.append("Couldn't check for a running Time Machine backup.")
+    unseen = [*(images or []), *(backups or [])]
+    # What macOS itself reports is more precise than the helper process lsof may show
+    known = {lock["pid"] for lock in unseen}
+    started = process_start_times(list(processes)) or {}
+    results = LockList(warnings=warnings)
 
     for pid, data in processes.items():
+        if pid in known:
+            continue
         # Make sure the process is still alive
         try:
             os.kill(pid, 0)
@@ -429,7 +562,8 @@ def get_disk_locks(volume_path: str) -> list[dict]:
         if name.lower() in IGNORED_COMMANDS:
             continue
 
-        cat_id, cat_label, is_system = classify_process(name, pid)
+        cat_id, cat_label, is_system = classify_process(name, pid, executable)
+        main_pid = None if is_system else main_app_pid(pid, table)
         paths = sorted(data["files"])
         kinds = {path: lock_kind(fd, file_type, path, executable) for path, (fd, file_type) in data["files"].items()}
 
@@ -437,98 +571,502 @@ def get_disk_locks(volume_path: str) -> list[dict]:
             "pid": pid,
             "name": name,
             "executable": executable,
+            # Empty when unknown; such a process is never sent anything
+            "started": started.get(pid, ""),
             "user": data["user"] or "n/a",
             "category_id": cat_id,
             "category_label": cat_label,
             "is_system": is_system,
             "origin": describe_origin(pid, table),
+            # The app that is asked to quit when this is only one of its helpers
+            "quits_app": app_name(executable) if main_pid not in (None, pid) else None,
+            "runs_work": None,
+            "can_quit": cat_id != "image",
+            "mounts": [],
             "kinds": sorted(set(kinds.values())),
             "file_count": len(paths),
             "files": [{"path": p, "kind": kinds[p]} for p in paths[:MAX_FILES_PER_PROCESS]],
         })
 
-    # AI agents and dev tools first, macOS services last
-    priority = {"ai": 0, "dev": 1, "terminal": 2, "app": 3, "system": 4}
-    results.sort(key=lambda x: (priority.get(x["category_id"], 99), -x["file_count"], x["name"]))
+    mark_work_owners(results, table)
+    results += unseen
+    add_advice(results)
+    sort_locks(results)
     return results
 
 
-def wait_for_process_exit(pid: int) -> bool:
-    """Waits until the process exits or the timeout runs out."""
-    deadline = time.monotonic() + PROCESS_EXIT_TIMEOUT
-    while True:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return True
-        except PermissionError:
-            return False
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return False
-        time.sleep(min(0.05, remaining))
+def sort_locks(locks: list[dict]) -> None:
+    locks.sort(key=lambda x: (CATEGORY_ORDER.get(x["category_id"], 99), -x["file_count"], x["name"]))
 
 
-def terminate_process(pid: int, force: bool = False) -> tuple[bool, str]:
-    """Terminates a single process."""
-    if pid <= 1:
-        return False, "The root system process (PID <= 1) can't be terminated."
+def add_advice(locks: list[dict]) -> None:
+    for lock in locks:
+        if lock["category_id"] in WORK_CATEGORIES:
+            lock["advice"] = work_message(lock)
+        else:
+            lock["advice"] = owner_message(lock) if lock.get("runs_work") else None
 
-    if pid == os.getpid():
-        return False, "SafeEject can't terminate itself."
 
+def mark_work_owners(locks: list[dict], table: dict[int, tuple[int, str]]) -> None:
+    """
+    Marks programs that would take a running copy or virtual machine down with
+    them: the shell or agent that started it, or the app it is a part of. For
+    virtual machines this includes the known programs that could be the owner.
+    """
+    work = [lock for lock in locks if lock["category_id"] in WORK_CATEGORIES]
+    has_vm = any(lock["category_id"] == "vm" for lock in work)
+    for lock in locks:
+        if lock["is_system"] or lock["category_id"] in WORK_CATEGORIES:
+            continue
+        target = main_app_pid(lock["pid"], table) or lock["pid"]
+        bundle = app_bundle_path(lock["executable"])
+        for item in work:
+            if target in ancestors(item["pid"], table) or (bundle and bundle == app_bundle_path(item["executable"])):
+                lock["runs_work"] = item["name"]
+                break
+        else:
+            if has_vm and lock["name"].lower() in VM_HOSTS:
+                lock["runs_work"] = A_VIRTUAL_MACHINE
+
+
+def _reported_lock(pid: int, name: str, user: str, category: str, path: str, mounts: list[str]) -> dict:
+    """A lock macOS reports itself. There is no process here the user could sensibly quit."""
+    return {
+        "pid": pid, "name": name, "executable": "", "started": "", "user": user,
+        "category_id": category, "category_label": CATEGORY_LABELS[category], "is_system": False,
+        "origin": {"app": None, "own_app": False, "parent": None},
+        "quits_app": None, "runs_work": None, "can_quit": False, "mounts": mounts,
+        "kinds": ["file"], "file_count": 1, "files": [{"path": path, "kind": "file"}],
+    }
+
+
+def attached_image_locks(volume_path: str) -> Optional[list[dict]]:
+    """
+    Finds attached disk images whose file is on the volume. The process behind an
+    image can belong to macOS, and then lsof doesn't show it. Returns None when
+    macOS doesn't answer, which must not be read as "no images".
+    """
+    prefix = volume_path.rstrip("/") + "/"
+    locks = []
     try:
-        sig = signal.SIGKILL if force else signal.SIGTERM
-        os.kill(pid, sig)
-        if not wait_for_process_exit(pid):
-            return False, f"PID {pid} got the signal but didn't exit within {PROCESS_EXIT_TIMEOUT} seconds."
-        how = "force quit" if force else "quit normally"
-        return True, f"PID {pid} {how}."
+        res = subprocess.run(["hdiutil", "info", "-plist"], capture_output=True, timeout=SCAN_TIMEOUT)
+        for image in plistlib.loads(res.stdout).get("images", []):
+            path = os.path.realpath(image.get("image-path") or "/")
+            if not path.startswith(prefix):
+                continue
+            mounts = [e["mount-point"] for e in image.get("system-entities", []) if e.get("mount-point")]
+            locks.append(_reported_lock(int(image.get("hdid-pid") or 0), os.path.basename(path),
+                                        get_username(image.get("owner-uid", "n/a")), "image", path, mounts))
+    except Exception:
+        return None
+    return locks
+
+
+def time_machine_locks(volume_path: str, table: dict[int, tuple[int, str]]) -> Optional[list[dict]]:
+    """
+    Reports a Time Machine backup that is writing to the volume right now. backupd
+    runs as root, so lsof doesn't show it to a normal user. None means unknown.
+    """
+    try:
+        res = subprocess.run(["tmutil", "status", "-X"], capture_output=True, timeout=SCAN_TIMEOUT)
+        status = plistlib.loads(res.stdout)
+        target = os.path.realpath(status.get("DestinationMountPoint") or "/")
+        if not status.get("Running") or not (target + "/").startswith(volume_path.rstrip("/") + "/"):
+            return []
+    except Exception:
+        return None
+    table = table or get_process_table()
+    pid = next((p for p, (_, path) in table.items() if display_name(path) == "backupd"), 0)
+    return [_reported_lock(pid, "Time Machine", "root", "copy", target, [])]
+
+
+def work_message(lock: dict) -> str:
+    """Says what is still running and what to do about it."""
+    who = lock["name"] + (f" (PID {lock['pid']})" if lock["pid"] and lock["can_quit"] else "")
+    if lock["category_id"] == "vm":
+        return f"{who} is running a virtual machine from this disk. Shut the virtual machine down first."
+    if lock["name"].lower() in IMAGE_PROCESSES:
+        return "A disk image stored on this disk is attached. Eject it in Finder first."
+    if lock["category_id"] == "image":
+        mounts = " and ".join(f"'{os.path.basename(m)}'" for m in lock["mounts"]) or "it"
+        return f"The disk image {who} is attached. Eject {mounts} first."
+    return f"{who} is still copying or backing up files. Let it finish first."
+
+
+def owner_message(lock: dict) -> str:
+    """Says why a program is left out of a bulk close."""
+    runs = "may be running" if lock["runs_work"] == A_VIRTUAL_MACHINE else "is running"
+    return (f"{lock['name']} (PID {lock['pid']}) {runs} {lock['runs_work']}, which would stop with it. "
+            "Let that finish or shut it down first.")
+
+
+class RunningApp(NamedTuple):
+    pid: int
+    name: str
+    bundle: str
+
+
+# Lists the apps macOS knows about as [pid, policy, bundle path, name] rows. Policy 0
+# is an app with windows, 1 one without a Dock icon, 2 a background process.
+LIST_APPS_SCRIPT = """
+ObjC.import('AppKit');
+function run() {
+  const apps = $.NSWorkspace.sharedWorkspace.runningApplications;
+  const rows = [];
+  for (let i = 0; i < apps.count; i++) {
+    const app = apps.objectAtIndex(i);
+    const bundle = app.bundleURL.isNil() ? '' : ObjC.unwrap(app.bundleURL.path);
+    rows.push([app.processIdentifier, app.activationPolicy, bundle, ObjC.unwrap(app.localizedName) || '']);
+  }
+  return JSON.stringify(rows);
+}
+"""
+
+# Sends the same quit event as the Dock's Quit and prints the app's answer: 0 or an
+# error code. NSRunningApplication.terminate isn't used because it reports success
+# even when macOS blocks the event.
+QUIT_APP_SCRIPT = """
+ObjC.import('Foundation');
+function run(argv) {
+  const target = $.NSAppleEventDescriptor.descriptorWithProcessIdentifier(Number(argv[0]));
+  const event = $.NSAppleEventDescriptor
+    .appleEventWithEventClassEventIDTargetDescriptorReturnIDTransactionID(0x61657674, 0x71756974, target, -1, 0);
+  const error = $();
+  const waitForReply = 3;
+  const reply = event.sendEventWithOptionsTimeoutError(waitForReply, Number(argv[1]), error);
+  if (reply.isNil()) return String(error.code);
+  const code = reply.paramDescriptorForKeyword(0x6572726e);
+  return String(code.isNil() ? 0 : code.int32Value);
+}
+"""
+APPLE_EVENT_CANCELED = -128
+APPLE_EVENT_FAILED = -10000
+# Not permitted, consent needed, privilege violation, or the request couldn't be sent at all
+APPLE_EVENT_DENIED = {-1743, -1744, -10004, APPLE_EVENT_FAILED}
+
+
+def list_running_apps() -> Optional[list[RunningApp]]:
+    """
+    Lists the apps that can be asked to quit. Returns None when macOS doesn't say,
+    which must not be read as "nothing here is an app".
+    """
+    try:
+        res = subprocess.run(["osascript", "-l", "JavaScript", "-e", LIST_APPS_SCRIPT],
+                             capture_output=True, text=True, cwd="/", timeout=SCAN_TIMEOUT)
+        rows = json.loads(res.stdout)
+        # Finder is always there, so a list without a single normal app is not a real answer
+        if not any(int(policy) == 0 for _, policy, _, _ in rows):
+            return None
+        return [RunningApp(int(pid), name, bundle) for pid, policy, bundle, name in rows
+                if int(policy) == 0 or (int(policy) == 1 and bundle.endswith(".app"))]
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+        return None
+
+
+class QuitRequest:
+    """Asks an app to quit. The answer comes when the app has decided, which can take a while."""
+
+    def __init__(self, pid: int):
+        self._answer: Optional[int] = None
+        self._process = subprocess.Popen(
+            ["osascript", "-l", "JavaScript", "-e", QUIT_APP_SCRIPT, str(pid), str(APP_QUIT_TIMEOUT)],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, cwd="/")
+
+    def answer(self) -> Optional[int]:
+        """0 or an Apple event error code, or None while the app hasn't answered."""
+        if self._answer is None and self._process.poll() is not None:
+            try:
+                self._answer = int(self._process.communicate()[0])
+            except ValueError:
+                self._answer = APPLE_EVENT_FAILED
+        return self._answer
+
+    def close(self) -> None:
+        """Stops waiting. This only ends the messenger: the app keeps its question open."""
+        if self.answer() is None:
+            self._process.kill()
+            self._process.communicate()
+
+
+def _is_part_of_macos(pid: int, executable: str) -> bool:
+    """macOS restarts its own agents after a signal, but not always after a normal quit."""
+    return (classify_process(display_name(executable), pid, executable)[2]
+            or (executable.startswith("/System/Library/")
+                and not executable.startswith("/System/Library/CoreServices/Applications/")))
+
+
+def find_app_to_quit(pid: int, table: dict[int, tuple[int, str]],
+                     apps: Optional[list[RunningApp]]) -> Union[RunningApp, QuitResult, None]:
+    """
+    Decides who gets the quit request. Returns the app to ask, None for a
+    command-line tool that gets a signal, or a QuitResult when neither is safe.
+    """
+    executable = table.get(pid, (0, ""))[1]
+    if executable and _is_part_of_macos(pid, executable):
+        return None
+    if apps is None:
+        # Python itself is a .app inside a framework; that one is a tool
+        if executable and (not app_bundle_path(executable) or ".framework/" in executable):
+            return None
+        return QuitResult(False, f"Couldn't check whether PID {pid} is an app with open windows, so it wasn't stopped. "
+                                 "Quit it yourself, then try again.", "refused")
+
+    by_pid = {app.pid: app for app in apps}
+    app = by_pid.get(main_app_pid(pid, table) or pid)
+    if app is None:
+        bundle = app_bundle_path(executable)
+        if bundle and APP_HELPER_RE.match(executable[len(bundle) + 1:]):
+            copies = [a for a in apps if a.bundle == bundle]
+            if len(copies) > 1:
+                return QuitResult(False, f"More than one copy of {copies[0].name} is open. "
+                                         "Quit the one that uses the disk yourself.", "refused")
+            app = copies[0] if copies else None
+    app = app or by_pid.get(pid)
+    if app and app.pid in ancestors(os.getpid(), table):
+        return QuitResult(False, f"SafeEject is running inside {app.name}, so it didn't quit it. "
+                                 "Quit it yourself, or start SafeEject from another app.", "refused")
+    return app
+
+
+def _is_running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
     except ProcessLookupError:
-        return True, f"PID {pid} isn't running anymore."
+        return False
     except PermissionError:
-        return False, f"Not allowed to terminate PID {pid}. It may need root."
-    except Exception as e:
-        return False, f"Couldn't terminate PID {pid}: {e}"
+        pass
+    return True
 
 
-def terminate_all_locks(volume_path: str, force: bool = False, include_system: bool = False) -> dict:
-    """Terminates every process holding the volume."""
-    killed = []
-    skipped = []
-    failed = []
+def _identity_problem(pid: int, expected: str, running: Optional[dict[int, str]]) -> Optional[QuitResult]:
+    """Checks that a PID still belongs to the process that was scanned."""
+    if running is None or not expected:
+        return QuitResult(False, f"Couldn't confirm that PID {pid} is still the same program, so nothing was sent to it. "
+                                 "Rescan and try again.", "refused")
+    if pid not in running:
+        return QuitResult(True, f"PID {pid} isn't running anymore.")
+    if running[pid] != expected:
+        return QuitResult(False, f"PID {pid} belongs to another program now, so nothing was sent to it. "
+                                 "Rescan and try again.", "changed")
+    return None
 
+
+def terminate_processes(pids: list[int], force: bool = False,
+                        started: Optional[dict[int, str]] = None) -> dict[int, QuitResult]:
+    """
+    Closes processes. Apps are asked to quit the way the Dock does it, so they can
+    offer to save open documents; command-line tools get SIGTERM. An app never gets
+    a signal instead of the request: only force=True does that, with SIGKILL.
+    "started" holds the start times from the scan; a PID that has been handed to
+    another program since then is left alone.
+    """
+    results: dict[int, QuitResult] = {}
+    waiting: dict[int, Optional[RunningApp]] = {}
+    requests: dict[int, QuitRequest] = {}
+    targets = [pid for pid in dict.fromkeys(pids) if pid > 1 and pid != os.getpid()]
+    table = get_process_table() if targets and not force else {}
+    apps = list_running_apps() if targets and not force else []
+    # Checked last, right before anything is sent
+    running = process_start_times(targets) if started is not None else None
+
+    for pid in dict.fromkeys(pids):
+        if pid <= 1:
+            results[pid] = QuitResult(False, "The root system process (PID <= 1) can't be terminated.", "refused")
+            continue
+        if pid == os.getpid():
+            results[pid] = QuitResult(False, "SafeEject can't terminate itself.", "refused")
+            continue
+        problem = _identity_problem(pid, started.get(pid) or "", running) if started is not None else None
+        if problem:
+            results[pid] = problem
+            continue
+        app = None if force else find_app_to_quit(pid, table, apps)
+        if isinstance(app, QuitResult):
+            results[pid] = app
+            continue
+        try:
+            if app is None:
+                os.kill(pid, signal.SIGKILL if force else signal.SIGTERM)
+            elif app.pid not in requests:
+                requests[app.pid] = QuitRequest(app.pid)
+            waiting[pid] = app
+        except ProcessLookupError:
+            results[pid] = QuitResult(True, f"PID {pid} isn't running anymore.")
+        except PermissionError:
+            results[pid] = QuitResult(False, f"Not allowed to terminate PID {pid}. It may need root.", "not_allowed")
+        except Exception as e:
+            results[pid] = QuitResult(False, f"Couldn't terminate PID {pid}: {e}", "refused")
+
+    start = time.monotonic()
+    leftover_helpers: set[int] = set()
+    while waiting:
+        for pid, app in list(waiting.items()):
+            result = _check_exit(pid, app, requests, leftover_helpers, force)
+            if result:
+                results[pid] = result
+                del waiting[pid]
+        if not waiting:
+            break
+        elapsed = time.monotonic() - start
+        for pid, app in list(waiting.items()):
+            if app and elapsed >= APP_QUIT_TIMEOUT:
+                results[pid] = QuitResult(False, f"{app.name} was asked to quit but is still open. It may be asking "
+                                                 "whether to save your work. Answer it, then try again.", "waiting")
+                del waiting[pid]
+            elif not app and elapsed >= PROCESS_EXIT_TIMEOUT:
+                results[pid] = QuitResult(False, f"PID {pid} got the signal but didn't exit within "
+                                                 f"{PROCESS_EXIT_TIMEOUT} seconds.", "timeout")
+                del waiting[pid]
+        if waiting:
+            time.sleep(0.05)
+
+    for request in requests.values():
+        request.close()
+    return results
+
+
+def _check_exit(pid: int, app: Optional[RunningApp], requests: dict[int, QuitRequest],
+                leftover_helpers: set[int], force: bool) -> Optional[QuitResult]:
+    """Returns the outcome once a process has exited or its app has said no."""
+    app_running = app is not None and _is_running(app.pid)
+    if not app_running:
+        if not _is_running(pid):
+            if app:
+                return QuitResult(True, f"{app.name} quit normally.")
+            return QuitResult(True, f"PID {pid} {'force quit' if force else 'quit normally'}.")
+        if app and pid != app.pid and pid not in leftover_helpers:
+            # The app itself is gone, so its helper has nothing left to save
+            leftover_helpers.add(pid)
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                pass
+        return None
+
+    answer = requests[app.pid].answer()
+    if answer == APPLE_EVENT_CANCELED:
+        return QuitResult(False, f"{app.name} is still open because quitting was canceled there. "
+                                 "Quit it yourself, then try again.", "waiting")
+    if answer in APPLE_EVENT_DENIED:
+        return QuitResult(False, f"macOS didn't let SafeEject ask {app.name} to quit, so it is still open. Quit it "
+                                 "yourself, or allow it in System Settings > Privacy & Security > Automation.", "refused")
+    return None
+
+
+def terminate_process(pid: int, force: bool = False, started: Optional[str] = None) -> QuitResult:
+    """Closes a single process, or leaves it alone when it didn't start at the given time."""
+    return terminate_processes([pid], force=force, started=None if started is None else {pid: started})[pid]
+
+
+def close_locks(locks: list[dict], include_system: bool, only: Optional[dict[int, Optional[str]]],
+                close: Callable[[list[dict]], dict[int, QuitResult]]) -> dict:
+    """
+    Closes the given locks in one go. Copies, virtual machines and disk images are
+    always left alone, together with the programs that would take them down.
+    With "only", nothing but these processes (PID and start time) is closed: those
+    are the ones the user saw and agreed to.
+    """
+    killed, skipped, failed, held, unapproved, closing = [], [], [], [], [], []
+    for item in locks:
+        entry = {"pid": item["pid"], "name": item["name"]}
+        if item["is_system"]:
+            if include_system:
+                closing.append(item)
+            else:
+                skipped.append({**entry, "reason": "macOS service"})
+        elif item.get("category_id") in WORK_CATEGORIES:
+            held.append({**entry, "category_id": item["category_id"], "reason": work_message(item)})
+        elif item.get("runs_work"):
+            held.append({**entry, "category_id": item["category_id"], "reason": owner_message(item)})
+        elif only is None or (item["pid"] in only and only[item["pid"]] in (None, item.get("started"))):
+            closing.append(item)
+        else:
+            unapproved.append(entry)
+
+    results = close(closing) if closing else {}
+    for item in closing:
+        success, message, reason = results[item["pid"]]
+        entry = {"pid": item["pid"], "name": item["name"]}
+        if success:
+            killed.append({**entry, "msg": message})
+        else:
+            failed.append({**entry, "app": item.get("quits_app"), "error": message, "reason": reason})
+
+    return {
+        "success": not failed and not held and not unapproved,
+        "killed_count": len(killed), "killed": killed,
+        "skipped_count": len(skipped), "skipped": skipped,
+        "held_count": len(held), "held": held,
+        "unapproved_count": len(unapproved), "unapproved": unapproved,
+        "failed_count": len(failed), "failed": failed,
+    }
+
+
+def scan_failure(error: Exception) -> dict:
+    """The result of a bulk close that never started."""
+    return {
+        "success": False, "stage": "scan_failed", "message": str(error),
+        "killed_count": 0, "killed": [], "skipped_count": 0, "skipped": [],
+        "held_count": 0, "held": [], "unapproved_count": 0, "unapproved": [], "failed_count": 0, "failed": [],
+    }
+
+
+def terminate_all_locks(volume_path: str, force: bool = False, include_system: bool = False,
+                        only: Optional[dict[int, Optional[str]]] = None) -> dict:
+    """Closes the processes holding the volume, except work that must not be cut short."""
     try:
         if os.path.realpath(volume_path) == "/":
             raise LockScanError("Processes on the system disk can't be closed in bulk.")
         locks = get_disk_locks(volume_path)
     except LockScanError as e:
-        return {
-            "success": False, "stage": "scan_failed", "message": str(e),
-            "killed_count": 0, "killed": [], "skipped_count": 0, "skipped": [],
-            "failed_count": 0, "failed": [],
-        }
+        return scan_failure(e)
+    return close_locks(locks, include_system, only, lambda items: terminate_processes(
+        [item["pid"] for item in items], force=force, started={item["pid"]: item.get("started", "") for item in items}))
 
-    for item in locks:
-        pid = item["pid"]
-        if item["is_system"] and not include_system:
-            skipped.append({"pid": pid, "name": item["name"], "reason": "macOS service"})
-            continue
 
-        success, msg = terminate_process(pid, force=force)
-        if success:
-            killed.append({"pid": pid, "name": item["name"], "msg": msg})
-        else:
-            failed.append({"pid": pid, "name": item["name"], "error": msg})
+def volumes_on_same_disk(mount_point: str) -> list[str]:
+    """Lists where the other volumes of the same physical disk are mounted. Best effort."""
+    try:
+        res = subprocess.run(["diskutil", "list", "-plist"], capture_output=True, timeout=SCAN_TIMEOUT)
+        entries = plistlib.loads(res.stdout).get("AllDisksAndPartitions", [])
+    except Exception:
+        return []
+    disks: dict[str, set] = {}
+    for entry in entries:
+        # An APFS container is listed as a disk of its own; its store names the real one
+        stores = [store["DeviceIdentifier"] for store in entry.get("APFSPhysicalStores", [])]
+        disk = re.sub(r"(?<=\d)s\d.*", "", (stores or [entry.get("DeviceIdentifier", "")])[0])
+        volumes = [entry, *entry.get("Partitions", []), *entry.get("APFSVolumes", [])]
+        disks.setdefault(disk, set()).update(v["MountPoint"] for v in volumes if v.get("MountPoint"))
+    for mounts in disks.values():
+        if mount_point in mounts:
+            return sorted(mounts - {mount_point})
+    return []
 
+
+def eject_blocked(blocking: list[dict]) -> dict:
+    """The result of an eject that was stopped by programs still using the disk."""
+    work = [lock for lock in blocking if lock.get("category_id") in WORK_CATEGORIES]
+    if work:
+        return {"success": False, "stage": "work_in_progress", "remaining_locks": blocking,
+                "message": "The disk wasn't ejected. " + " ".join(work_message(lock) for lock in work)}
+    return {"success": False, "stage": "locks_detected", "remaining_locks": blocking,
+            "message": f"{len(blocking)} process(es) are still using the disk. Close them first."}
+
+
+def unmounted_only(volume_path: str, others: list[str], detail: str) -> dict:
+    """The volume is gone from Finder, but the disk is still connected and may be in use."""
+    if others:
+        names = ", ".join(f"'{os.path.basename(m)}'" for m in others)
+        advice = f"Still mounted from the same disk: {names}. Eject {'it' if len(others) == 1 else 'them'} as well."
+    else:
+        advice = "Eject it in Disk Utility, or shut down the Mac before you unplug it."
     return {
-        "success": len(failed) == 0,
-        "killed_count": len(killed),
-        "killed": killed,
-        "skipped_count": len(skipped),
-        "skipped": skipped,
-        "failed_count": len(failed),
-        "failed": failed,
+        "success": False,
+        "stage": "unmounted_only",
+        "message": f"Don't unplug the cable yet. '{volume_path}' was unmounted, but macOS couldn't eject the disk. {advice}",
+        "still_mounted": others,
+        "detail": detail,
     }
 
 
@@ -536,7 +1074,8 @@ def safe_eject_volume(volume_path: str) -> dict:
     """
     1. Checks the target and any remaining locks.
     2. Flushes disk caches (sync).
-    3. Runs diskutil eject, or diskutil unmount as a fallback.
+    3. Runs diskutil eject, or diskutil unmount as a fallback. Only an ejected disk
+       counts as a success: after an unmount it still isn't safe to unplug.
     """
     norm_path = os.path.realpath(volume_path)
 
@@ -552,13 +1091,9 @@ def safe_eject_volume(volume_path: str) -> dict:
     # themselves when it is ejected, so only other processes block.
     blocking = [lock for lock in remaining_locks if not lock.get("is_system")]
     if blocking:
-        return {
-            "success": False,
-            "stage": "locks_detected",
-            "message": f"{len(blocking)} process(es) are still using the disk. Close them first.",
-            "remaining_locks": blocking,
-        }
+        return eject_blocked(blocking)
 
+    others = volumes_on_same_disk(norm_path)
     try:
         subprocess.run(["sync"], check=True, timeout=SCAN_TIMEOUT)
         # Try eject first
@@ -571,20 +1106,20 @@ def safe_eject_volume(volume_path: str) -> dict:
                 "output": res.stdout.strip(),
             }
 
-        # Fall back to unmount
-        cmd_unmount = ["diskutil", "unmount", norm_path]
-        res_un = subprocess.run(cmd_unmount, capture_output=True, text=True, timeout=30)
-        if res_un.returncode == 0:
-            return {
-                "success": True,
-                "message": f"'{volume_path}' was unmounted.",
-                "output": res_un.stdout.strip(),
-            }
+        # A failed eject can still have unmounted some volumes, this one included
+        error = res.stderr.strip()
+        unmounted = not os.path.ismount(norm_path)
+        if not unmounted:
+            res_un = subprocess.run(["diskutil", "unmount", norm_path], capture_output=True, text=True, timeout=30)
+            unmounted = res_un.returncode == 0
+            error = error or res_un.stderr.strip()
+        if unmounted:
+            return unmounted_only(volume_path, [m for m in others if os.path.ismount(m)], error)
 
         return {
             "success": False,
             "stage": "eject_failed",
-            "message": f"Couldn't eject the disk: {res.stderr.strip() or res_un.stderr.strip() or 'unknown error'}",
+            "message": f"Couldn't eject the disk: {error or 'unknown error'}",
         }
     except Exception as e:
         return {
@@ -680,6 +1215,14 @@ def notify(title: str, message: str) -> None:
         pass
 
 
+def notify_eject(result: dict) -> None:
+    """Announces an ejected disk, and warns when it only looks ejected."""
+    if result.get("success"):
+        notify("SafeEject", result["message"])
+    elif result.get("stage") == "unmounted_only":
+        notify("Don't unplug the disk yet", result["message"])
+
+
 class LiveBackend:
     """Runs real scans and commands on this Mac."""
 
@@ -691,16 +1234,16 @@ class LiveBackend:
     def locks(self, volume: str) -> list[dict]:
         return get_disk_locks(volume)
 
-    def kill(self, pid: int, force: bool) -> tuple[bool, str]:
-        return terminate_process(pid, force=force)
+    def kill(self, pid: int, force: bool, started: Optional[str] = None) -> QuitResult:
+        return terminate_process(pid, force=force, started=started)
 
-    def kill_all(self, volume: str, force: bool, include_system: bool) -> dict:
-        return terminate_all_locks(volume, force=force, include_system=include_system)
+    def kill_all(self, volume: str, force: bool, include_system: bool,
+                 only: Optional[dict[int, Optional[str]]] = None) -> dict:
+        return terminate_all_locks(volume, force=force, include_system=include_system, only=only)
 
     def eject(self, volume: str) -> dict:
         result = safe_eject_volume(volume)
-        if result.get("success"):
-            notify("SafeEject", result["message"])
+        notify_eject(result)
         return result
 
     def spotlight_status(self, volume: str) -> Optional[bool]:
@@ -713,13 +1256,14 @@ class LiveBackend:
         return reveal_in_finder(path)
 
 
-def _demo_lock(pid, executable, user, origin, files):
+def _demo_lock(pid, executable, user, origin, files, quits_app=None):
     name = display_name(executable)
     cat_id, cat_label, is_system = classify_process(name, pid)
     return {
-        "pid": pid, "name": name, "executable": executable, "user": user,
+        "pid": pid, "name": name, "executable": executable, "started": "demo", "user": user,
         "category_id": cat_id, "category_label": cat_label, "is_system": is_system,
         "origin": {"app": None, "own_app": False, "parent": None, **origin},
+        "quits_app": quits_app, "runs_work": None, "can_quit": True, "mounts": [],
         "kinds": sorted({kind for _, kind in files}),
         "file_count": len(files),
         "files": [{"path": path, "kind": kind} for path, kind in files],
@@ -759,7 +1303,7 @@ class DemoBackend:
                             (f"{app}/src", "directory")]),
                 _demo_lock(51022, "/Applications/Cursor.app/Contents/Frameworks/Cursor Helper (Plugin).app/"
                            "Contents/MacOS/Cursor Helper (Plugin)", "alex", {"app": "Cursor", "own_app": True},
-                           [(f"{app}/.git", "directory"), (f"{app}/src", "directory")]),
+                           [(f"{app}/.git", "directory"), (f"{app}/src", "directory")], quits_app="Cursor"),
                 _demo_lock(52110, "/opt/homebrew/bin/python3.12", "alex", {"app": "iTerm"},
                            [(f"{t7}/projects/analytics/data/events.sqlite", "database"),
                             (f"{t7}/projects/analytics/data/events.sqlite-wal", "database")]),
@@ -767,7 +1311,10 @@ class DemoBackend:
                 _demo_lock(389, "/System/Library/Frameworks/CoreServices.framework/Frameworks/Metadata.framework/"
                            "Support/mds_stores", "root", {}, [(f"{t7}/.Spotlight-V100/Store-V2/store.db", "database")]),
             ],
-            "/Volumes/Archive": [],
+            "/Volumes/Archive": [
+                _demo_lock(53340, "/usr/bin/rsync", "alex", {"app": "Terminal"},
+                           [("/Volumes/Archive/Backups/2026-12/photos.tar", "file")]),
+            ],
             "/": [],
         }
         self._spotlight = {t7: True, "/Volumes/Archive": False}
@@ -784,39 +1331,30 @@ class DemoBackend:
     def locks(self, volume: str) -> list[dict]:
         self._find_volume(volume)
         locks = [dict(lock) for lock in self._locks.get(volume, [])]
-        # Same order as a real scan
-        priority = {"ai": 0, "dev": 1, "terminal": 2, "app": 3, "system": 4}
-        locks.sort(key=lambda x: (priority[x["category_id"]], -x["file_count"], x["name"]))
+        sort_locks(locks)
+        add_advice(locks)
         return locks
 
-    def kill(self, pid: int, force: bool) -> tuple[bool, str]:
+    def kill(self, pid: int, force: bool, started: Optional[str] = None) -> QuitResult:
         if pid in self.STUBBORN_PIDS and not force:
-            return False, f"PID {pid} got the signal but didn't exit within {PROCESS_EXIT_TIMEOUT} seconds."
+            return QuitResult(False, f"PID {pid} got the signal but didn't exit within {PROCESS_EXIT_TIMEOUT} seconds.",
+                              "timeout")
         for locks in self._locks.values():
             for lock in locks:
                 if lock["pid"] == pid:
                     locks.remove(lock)
-                    return True, f"PID {pid} {'force quit' if force else 'quit normally'}."
-        return True, f"PID {pid} isn't running anymore."
+                    who = lock["quits_app"] if lock["quits_app"] and not force else f"PID {pid}"
+                    return QuitResult(True, f"{who} {'force quit' if force else 'quit normally'}.")
+        return QuitResult(True, f"PID {pid} isn't running anymore.")
 
-    def kill_all(self, volume: str, force: bool, include_system: bool) -> dict:
+    def kill_all(self, volume: str, force: bool, include_system: bool,
+                 only: Optional[dict[int, Optional[str]]] = None) -> dict:
         try:
             locks = self.locks(volume)
         except LockScanError as e:
-            return {"success": False, "stage": "scan_failed", "message": str(e), "killed_count": 0, "killed": [],
-                    "skipped_count": 0, "skipped": [], "failed_count": 0, "failed": []}
-        killed, skipped, failed = [], [], []
-        for lock in locks:
-            if lock["is_system"] and not include_system:
-                skipped.append({"pid": lock["pid"], "name": lock["name"], "reason": "macOS service"})
-                continue
-            success, msg = self.kill(lock["pid"], force)
-            if success:
-                killed.append({"pid": lock["pid"], "name": lock["name"], "msg": msg})
-            else:
-                failed.append({"pid": lock["pid"], "name": lock["name"], "error": msg})
-        return {"success": not failed, "killed_count": len(killed), "killed": killed,
-                "skipped_count": len(skipped), "skipped": skipped, "failed_count": len(failed), "failed": failed}
+            return scan_failure(e)
+        return close_locks(locks, include_system, only,
+                           lambda items: {item["pid"]: self.kill(item["pid"], force) for item in items})
 
     def eject(self, volume: str) -> dict:
         try:
@@ -825,10 +1363,9 @@ class DemoBackend:
             return {"success": False, "stage": "invalid_volume", "message": str(e)}
         if vol["is_system_root"]:
             return {"success": False, "stage": "invalid_volume", "message": "The system disk can't be ejected."}
-        blocking = [lock for lock in self._locks.get(volume, []) if not lock["is_system"]]
+        blocking = [lock for lock in self.locks(volume) if not lock["is_system"]]
         if blocking:
-            return {"success": False, "stage": "locks_detected", "remaining_locks": blocking,
-                    "message": f"{len(blocking)} process(es) are still using the disk. Close them first."}
+            return eject_blocked(blocking)
         self._volumes.remove(vol)
         self._locks.pop(volume, None)
         return {"success": True, "message": f"'{volume}' was ejected. You can unplug it now."}
@@ -932,7 +1469,8 @@ class SafeEjectHandler(SimpleHTTPRequestHandler):
             except LockScanError as e:
                 self._send_json({"error": str(e), "stage": "scan_failed"}, status=503)
                 return
-            self._send_json({"volume": volume, "locks": locks, "count": len(locks)})
+            self._send_json({"volume": volume, "locks": locks, "count": len(locks),
+                             "warnings": getattr(locks, "warnings", [])})
             return
 
         elif path == "/api/spotlight":
@@ -995,8 +1533,12 @@ class SafeEjectHandler(SimpleHTTPRequestHandler):
             if type(pid) is not int or pid <= 1:
                 self._send_json({"error": "Invalid or missing PID."}, status=400)
                 return
-            success, msg = backend.kill(pid, force)
-            self._send_json({"success": success, "message": msg}, status=200 if success else 400)
+            started = payload.get("started")
+            if started is not None and type(started) is not str:
+                self._send_json({"error": "started must be text."}, status=400)
+                return
+            result = backend.kill(pid, force, started)
+            self._send_json(result._asdict(), status=200 if result.success else 400)
             return
 
         elif path == "/api/kill_all":
@@ -1004,7 +1546,16 @@ class SafeEjectHandler(SimpleHTTPRequestHandler):
             if not self._valid_path(volume):
                 self._send_json({"error": "The volume parameter is required."}, status=400)
                 return
-            result = backend.kill_all(volume, payload.get("force", False), payload.get("include_system", False))
+            pids = payload.get("pids")
+            if pids is not None and (type(pids) is not list or any(type(pid) is not int for pid in pids)):
+                self._send_json({"error": "pids must be a list of numbers."}, status=400)
+                return
+            started = payload.get("started", {})
+            if type(started) is not dict or any(type(value) is not str for value in started.values()):
+                self._send_json({"error": "started must map PIDs to text."}, status=400)
+                return
+            only = None if pids is None else {pid: started.get(str(pid)) for pid in pids}
+            result = backend.kill_all(volume, payload.get("force", False), payload.get("include_system", False), only)
             self._send_json(result)
             return
 
@@ -1014,7 +1565,9 @@ class SafeEjectHandler(SimpleHTTPRequestHandler):
                 self._send_json({"error": "The volume parameter is required."}, status=400)
                 return
             result = backend.eject(volume)
-            self._send_json(result, status=200 if result.get("success") else 400)
+            # "Unmounted, but not ejected" is a result to act on, not a failed request
+            done = result.get("success") or result.get("stage") == "unmounted_only"
+            self._send_json(result, status=200 if done else 400)
             return
 
         elif path == "/api/spotlight":
@@ -1094,8 +1647,11 @@ def run_cli(args) -> int:
             return 1
         print(f"\n'{target}': {len(locks)} process(es) holding the disk")
         print("-" * 65)
+        warnings = getattr(locks, "warnings", [])
+        for warning in warnings:
+            print(f"! {warning}")
         if not locks:
-            print("Nothing is holding this disk. It's safe to eject.")
+            print("Nothing else was found." if warnings else "Nothing is holding this disk. It's safe to eject.")
         else:
             for item in locks:
                 origin = format_origin(item["origin"])
@@ -1105,16 +1661,33 @@ def run_cli(args) -> int:
                     print(f"     ↳ {KIND_LABELS.get(f['kind'], f['kind']):<18} {f['path']}")
                 if item["file_count"] > 3:
                     print(f"     ↳ ...and {item['file_count'] - 3} more")
+                if item.get("category_id") in WORK_CATEGORIES:
+                    print(f"     ! {work_message(item)}")
+                elif item.get("runs_work"):
+                    print(f"     ! {owner_message(item)}")
         print()
 
         exit_code = 0
         if args.kill_all and locks:
-            if not args.yes and not confirm("Close these processes? [y/N] "):
+            question = ("Force quit these processes? Unsaved work in them will be lost. [y/N] " if args.force
+                        else "Close these processes? [y/N] ")
+            if not args.yes and not confirm(question):
                 print("Cancelled.")
                 return 1
-            print("Closing processes...")
-            res = terminate_all_locks(target, force=args.force)
-            print(f"Closed: {res['killed_count']}, skipped: {res['skipped_count']}, failed: {res['failed_count']}")
+            print("Force quitting processes..." if args.force else "Closing processes...")
+            # An answer only covers what was listed above it
+            approved = None if args.yes else {item["pid"]: item.get("started") for item in locks}
+            res = terminate_all_locks(target, force=args.force, only=approved)
+            print(f"Closed: {res['killed_count']}, skipped: {res['skipped_count']}, failed: {res['failed_count']}, "
+                  f"left running: {res['held_count']}")
+            for item in res["failed"]:
+                print(f"  Not closed: {item['name']} (PID {item['pid']}). {item['error']}")
+            for item in res["held"]:
+                print(f"  Left running: {item['reason']}")
+            for item in res["unapproved"]:
+                print(f"  Left running: {item['name']} (PID {item['pid']}) started using the disk after you were asked.")
+            if res.get("message"):
+                print(f"  {res['message']}")
             if not res["success"]:
                 exit_code = 1
 
@@ -1122,9 +1695,10 @@ def run_cli(args) -> int:
             print("Ejecting the disk...")
             res = safe_eject_volume(target)
             print(res["message"])
-            if res["success"]:
-                notify("SafeEject", res["message"])
-            else:
+            if res.get("detail"):
+                print(f"macOS said: {res['detail']}")
+            notify_eject(res)
+            if not res["success"]:
                 exit_code = 1
         return exit_code
     return 0
@@ -1137,9 +1711,10 @@ def main():
     parser.add_argument("--demo", action="store_true", help="Run the dashboard with made-up disks and processes")
     parser.add_argument("--list", action="store_true", help="List mounted volumes")
     parser.add_argument("--scan", type=str, metavar="VOLUME", help="Show the processes holding a volume")
-    parser.add_argument("--kill-all", type=str, metavar="VOLUME", help="Close the processes holding a volume")
-    parser.add_argument("--eject", type=str, metavar="VOLUME", help="Eject a volume safely")
-    parser.add_argument("--force", action="store_true", help="Force quit (SIGKILL) with --kill-all")
+    parser.add_argument("--kill-all", type=str, metavar="VOLUME", help="Ask the apps and tools holding a volume to quit; copies, backups, virtual machines "
+                             "and attached disk images are left running")
+    parser.add_argument("--eject", type=str, metavar="VOLUME", help="Eject a volume safely; fails if the disk was only unmounted")
+    parser.add_argument("--force", action="store_true", help="Force quit (SIGKILL) with --kill-all; unsaved work is lost")
     parser.add_argument("--yes", "-y", action="store_true", help="Don't ask for confirmation with --kill-all")
     parser.add_argument("--version", action="version", version=f"SafeEject {__version__}")
 

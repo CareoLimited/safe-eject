@@ -925,6 +925,13 @@ svg {
   height: 18px;
 }
 
+.cat-copy,
+.cat-vm,
+.cat-image {
+  background: var(--orange-soft);
+  color: var(--orange-text);
+}
+
 .cat-ai {
   background: linear-gradient(160deg, #cf7bff 0%, #8d3fe0 100%);
 }
@@ -989,6 +996,13 @@ svg {
 .kind-cwd {
   background: var(--teal-soft);
   color: var(--teal-text);
+}
+
+.kind-copy,
+.kind-vm,
+.kind-image {
+  background: var(--orange-soft);
+  color: var(--orange-text);
 }
 
 .kind-database {
@@ -1311,6 +1325,12 @@ svg {
 .modal-icon svg {
   width: 28px;
   height: 28px;
+}
+
+.notice .modal-icon {
+  background: var(--orange-soft);
+  color: var(--orange-text);
+  box-shadow: none;
 }
 
 #modal-title {
