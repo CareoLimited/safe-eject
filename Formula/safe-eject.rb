@@ -7,8 +7,8 @@
 class SafeEject < Formula
   desc "See what keeps a macOS disk busy, close it, and eject it safely"
   homepage "https://github.com/CareoLimited/safe-eject"
-  url "https://github.com/CareoLimited/safe-eject/archive/refs/tags/v1.0.0.tar.gz"
-  sha256 "55da962e7eb236f4cb39a4a258d5cce3099fe28c1ae4bf4c756651e6fcbccd88"
+  url "https://github.com/CareoLimited/safe-eject/archive/refs/tags/v1.1.0.tar.gz"
+  sha256 "84d7676adc933b47a95c72774fcdb549e589705f04198fb46568fc3c3da412ed"
   license "MIT"
 
   depends_on :macos
