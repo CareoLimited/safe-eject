@@ -73,17 +73,10 @@ Even after you close your AI agents (Claude, Codex, Cursor…) and terminal wind
 
 ```bash
 brew tap careolimited/safe-eject https://github.com/CareoLimited/safe-eject
+brew install careolimited/safe-eject/safe-eject
 ```
 
-```bash
-brew trust careolimited/safe-eject
-```
-
-```bash
-brew install safe-eject
-```
-
-Recent Homebrew versions only install from taps you have marked as trusted, which is what the second command does. If your Homebrew says `trust` is an unknown command, skip it.
+Use the full name as shown. It tells Homebrew to trust this one formula and nothing else from the tap.
 
 Then start it with:
 

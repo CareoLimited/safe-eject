@@ -1,6 +1,6 @@
 # Homebrew formula for SafeEject. This repository doubles as its tap:
 #   brew tap careolimited/safe-eject https://github.com/CareoLimited/safe-eject
-#   brew install safe-eject
+#   brew install careolimited/safe-eject/safe-eject
 #
 # For each release: push a tag (v1.0.0), then run scripts/update-formula.sh with
 # the version to fill in the url and sha256 below, and commit the result.
