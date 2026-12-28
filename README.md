@@ -54,20 +54,26 @@ Even after you close your AI agents (Claude, Codex, Cursor…) and terminal wind
 - **Shows where it came from.** For example, `node · started by claude · in iTerm`, so you know which window to close.
 - **Quit & eject in one go.** It asks everything on the disk to quit and then ejects. macOS services such as Spotlight let go by themselves and are left alone.
   - **Apps are asked to quit like from the Dock,** so they can still ask you to save your work. An app that is still open after 10 seconds is reported as such, and the dashboard never force quits it in bulk. If one of an app's helpers holds the disk, the app itself is asked.
-  - **Command-line tools** get a normal `SIGTERM`. A force quit is only offered for the ones that ignore it.
+  - **Command-line tools** get a normal `SIGTERM`. A force quit is only offered for the ones that ignore it. A shell at an empty prompt is closed as if you closed its window.
+  - **Background services that start again by themselves,** such as those from `brew services`, are reported with the command that stops them.
+  - **The program SafeEject was started from** is left open, because SafeEject would stop with it.
+- **Looks at the whole disk.** Ejecting one volume ejects all volumes on the same physical disk, so the programs that use the others are listed too, and block the eject like the rest.
 - **Doesn't cut off unfinished work.** Running copies and backups (`cp`, `rsync`, `ditto`, `tar`, Time Machine…), virtual machines and attached disk images are listed separately, together with what to do about each one. They are never quit in bulk, and neither is a program that is known to run one of them. The disk isn't ejected until they are done. You can still quit a copy or virtual machine yourself after a confirmation.
 - **Only touches what you agreed to.** A program that starts using the disk after you were asked is left alone and shown to you first. Right before anything is sent, SafeEject checks that the PID still belongs to the same program.
-- **Tells "ejected" from "unmounted".** If macOS only unmounts the volume, you get a warning not to unplug the cable yet, with the names of the volumes that are still mounted from the same disk.
+- **Tells "ejected" from "unmounted".** If macOS only unmounts the volume, you get a warning not to unplug the cable yet, with the names of the volumes that are still mounted from the same disk. You get the same warning when macOS is still busy with the disk after 90 seconds. Once an ejected disk is connected again, the dashboard no longer says that you can unplug it.
+- **Tells disks with the same name apart.** Disks are shown under their folder in `/Volumes`, so two disks called Backup appear as `Backup` and `Backup 1`.
 - **Turns off Spotlight for a disk.** Spotlight indexing is a common reason a disk stays busy. macOS asks for your password when needed.
 - **Small helpers:**
-  - Groups processes as AI agents, dev tools, terminals, apps and macOS services.
+  - Groups processes as AI agents, dev tools, terminals, apps and macOS services. An app and its helpers share one row.
   - Search, Show in Finder, copy PID.
-  - Light and dark themes.
+  - Light and dark themes. It follows macOS until you pick one.
   - A macOS notification when the disk is ejected, or when it isn't safe to unplug yet.
-- **Live mode.** It re-scans every 3 seconds and pauses while a dialog is open or the tab is in the background.
+- **Live mode.** It re-scans every 3 seconds, or every 12 when nothing changes, and notices disks you connect or remove. It pauses while a dialog is open or the tab is in the background. As long as the page says a disk can be unplugged, the disk list is refreshed even when you paused it. The system disk is only scanned when you select it or rescan.
 - **No dependencies.** A single Python file using only the standard library. No `pip install`, no `npm install`.
 
 ## Install
+
+SafeEject is used and tested on macOS 27. Older versions may work but haven't been tried.
 
 ### Homebrew (recommended)
 
@@ -84,7 +90,11 @@ Then start it with:
 safe-eject
 ```
 
-The dashboard opens in your browser at `http://127.0.0.1:5005`. Update later with `brew upgrade safe-eject`.
+The dashboard opens in your browser. Its address is also printed in the terminal, in case you want to open it yourself.
+
+- **Stop it** with Ctrl+C in the terminal, or with **Quit SafeEject** at the bottom left of the dashboard. Closing the browser tab doesn't stop it.
+- **Update** with `brew upgrade safe-eject`.
+- **Uninstall** with `brew uninstall safe-eject`, then `brew untap careolimited/safe-eject`.
 
 ### From source
 
@@ -96,7 +106,7 @@ cd safe-eject
 python3 safe_eject.py
 ```
 
-After cloning you can also start it by double-clicking **`SafeEject.command`** in Finder.
+To uninstall, stop it and delete the folder. After cloning you can also start it by double-clicking **`SafeEject.command`** in Finder.
 
 > **Downloaded the ZIP instead?** Unzip it and run `python3 safe_eject.py` from Terminal inside the folder. Don't double-click `SafeEject.command` from a ZIP download: the file isn't signed, so macOS Gatekeeper blocks it. Homebrew and `git clone` don't have this problem.
 
@@ -115,10 +125,10 @@ From source, that's `python3 safe_eject.py --demo`.
 ## Command line
 
 ```bash
-# List mounted volumes
+# List mounted volumes and their paths
 safe-eject --list
 
-# Show what is holding a volume, and why
+# Show what is holding a volume or another volume of the same disk, and why
 safe-eject --scan /Volumes/MyDisk
 
 # Ask everything holding it to quit (asks you first; --yes skips the question).
@@ -130,7 +140,9 @@ safe-eject --kill-all /Volumes/MyDisk
 safe-eject --eject /Volumes/MyDisk
 ```
 
-From source, use `python3 safe_eject.py` in place of `safe-eject`. Other options: `--port 8080` uses another port, `--no-browser` doesn't open the browser, and `--version` prints the version.
+`--kill-all` and `--eject` can be used together, for the same disk. `--kill-all` with `--yes` only closes what uses the volume you named, not what uses other volumes of the same disk.
+
+You can use the name of the disk instead of its path: `safe-eject --scan MyDisk`. From source, use `python3 safe_eject.py` in place of `safe-eject`. Other options: `--port 8080` uses another port (if SafeEject is already running on the port, its page is opened instead), `--no-browser` doesn't open the browser, and `--version` prints the version.
 
 Example output:
 
@@ -147,19 +159,24 @@ The commands exit with a non-zero status when a scan, close or eject fails, so y
 SafeEject can terminate processes, so its local API is locked down:
 
 - **Local only.** The server listens only on `127.0.0.1` and can't be exposed to the network.
-- **No outgoing connections.** It makes no outgoing network requests and stores nothing.
-- **Origin checks.** Every request's `Host` and `Origin` are checked and no cross-origin access is granted, which blocks malicious websites and DNS rebinding.
-- **Session token.** Actions need a JSON body and a per-launch session token sent in the `X-SafeEject-Token` header. The dashboard handles this for you.
+- **No outgoing connections.** It makes no outgoing network requests. Your browser remembers the theme and the token below; nothing else is stored.
+- **Origin checks.** Every request's `Host` and `Origin` are checked and no cross-origin access is granted, which blocks malicious websites and DNS rebinding. Other pages can't show the dashboard in a frame.
+- **Session token.** Each launch makes a new token and opens the dashboard with it, as `http://127.0.0.1:5005/#<token>`. Reading disks and programs needs it as much as closing or ejecting does, so other users of the same Mac can't use your SafeEject. Don't share that address while SafeEject runs. It can stay in your browser's history, but the token stops working when SafeEject stops.
+- **One program at a time means one that uses the disk.** Before it closes a program, the server checks that the program still uses the disk you selected.
+- **Not as root.** The dashboard refuses to start with `sudo`. The terminal commands do work with it.
+- **Only macOS's own commands.** `lsof`, `diskutil` and the others are run from the system folders, whatever your `PATH` says.
 - **Safe defaults.**
-  - The system disk can't be ejected, and processes on it can't be closed in bulk.
+  - The system disk can't be ejected, and processes can only be closed in bulk on a disk under `/Volumes`.
   - Show in Finder only works for files on mounted disks.
   - Spotlight changes go through the standard macOS password dialog. The disk path is passed as an argument, never pasted into a shell command.
 
 ## Limitations
 
-- **Visibility.** Without root, `lsof` only sees processes you are allowed to inspect. Processes owned by other users or by the system may not show up.
-- **Categories.** Process groups are based on process names, so an unfamiliar tool may land in the generic "App" group. That also goes for backup tools and virtual machines SafeEject doesn't know, so check the list before you quit everything. Copies made in Finder aren't recognized either; macOS itself refuses to eject the disk while one is running.
+- **Visibility.** Without root, `lsof` only sees processes you are allowed to inspect. Processes owned by other users or by the system may not show up. To list those too, run `sudo safe-eject --scan /Volumes/MyDisk`.
+- **Network shares.** Shared folders of other computers, including those mounted with sshfs, aren't listed, because there is no disk to unplug. Disconnect them in Finder.
+- **Categories.** Process groups are based on process names, and for macOS services also on where the program is installed, so an unfamiliar tool may land in the generic "App" group. That also goes for backup tools and virtual machines SafeEject doesn't know, so check the list before you quit everything. Copies made in Finder aren't recognized either; macOS itself refuses to eject the disk while one is running.
 - **Virtual machines.** macOS doesn't always say which program a virtual machine belongs to. SafeEject leaves UTM, Lima, Tart and Docker alone while one is running; with another program, shut the virtual machine down before you use Quit All.
+- **Notifications.** macOS shows them under the name Script Editor. If none appear, allow Script Editor in System Settings > Notifications. The dashboard always shows whether a disk was ejected, until you dismiss it or connect the disk again.
 - **Permission to quit apps.** If macOS blocks SafeEject from asking an app to quit, SafeEject says so and leaves the app open. Quit the app yourself, or allow it in System Settings > Privacy & Security > Automation.
 
 ## Running the tests

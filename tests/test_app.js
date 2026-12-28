@@ -16,14 +16,19 @@ class Element {
     this.listeners = new Map();
     this.style = {};
     this.dataset = {};
+    this.attributes = {};
     this.textContent = '';
     const classes = new Set();
     this.classList = {
       add: name => classes.add(name), remove: name => classes.delete(name),
       contains: name => classes.has(name),
-      toggle: (name, force = !classes.has(name)) => force ? classes.add(name) : classes.delete(name),
+      toggle: (name, force = !classes.has(name)) => { classes[force ? 'add' : 'delete'](name); return force; },
     };
   }
+  setAttribute(name, value) { this.attributes[name] = value; }
+  showModal() { this.open = true; }
+  close() { this.open = false; }
+  focus() { Element.focused = this; }
   set innerHTML(value) { this.html = value; this.children = []; this.selectors.clear(); }
   get innerHTML() { return this.html || ''; }
   appendChild(child) { this.children.push(child); }
@@ -32,6 +37,11 @@ class Element {
   querySelector(selector) {
     if (!this.selectors.has(selector)) this.selectors.set(selector, new Element());
     return this.selectors.get(selector);
+  }
+  // As many elements as the class appears in the markup
+  querySelectorAll(selector) {
+    const count = this.innerHTML.split(`class="${selector.slice(1)}"`).length - 1;
+    return Array.from({ length: count }, (_, i) => this.querySelector(`${selector}[${i}]`));
   }
 }
 
@@ -45,7 +55,7 @@ function response(data, status = 200) {
   return { ok: status >= 200 && status < 300, status, json: async () => data };
 }
 
-function app() {
+function app({ hash = '#test-token', saved = {}, light = false } = {}) {
   const elements = new Map();
   const get = id => {
     if (!elements.has(id)) elements.set(id, new Element());
@@ -53,11 +63,16 @@ function app() {
   };
   const documentListeners = new Map();
   const timeouts = [];
+  const scheme = { matches: light, addEventListener: (type, callback) => { scheme.changed = callback; } };
   const context = vm.createContext({
     document: { getElementById: get, querySelectorAll: () => [], querySelector: get,
-      createElement: () => new Element(), body: new Element(), hidden: false,
+      createElement: () => new Element(), documentElement: new Element(), hidden: false,
       addEventListener: (type, callback) => documentListeners.set(type, callback) },
-    localStorage: { getItem: () => null, setItem() {} },
+    localStorage: { getItem: key => saved[key] ?? null, setItem: (key, value) => { saved[key] = value; },
+      removeItem: key => { delete saved[key]; } },
+    location: { hash, pathname: '/' },
+    history: { replaceState: (state, title, url) => { context.location.hash = ''; context.shownUrl = url; } },
+    matchMedia: () => scheme,
     fetch: () => { throw new Error('Real network request blocked'); },
     AbortController, setInterval: () => 1, clearInterval() {},
     setTimeout: (callback, ms) => { timeouts.push({ callback, ms }); return 1; },
@@ -82,7 +97,6 @@ function app() {
     const calls = [];
     context.fetch = async (url, options = {}) => {
       calls.push({ url, body: options.body ? JSON.parse(options.body) : null });
-      if (url === '/api/session') return response({ token: 'test-token' });
       for (const [prefix, handler] of Object.entries(table)) {
         if (url.startsWith(prefix)) return handler(calls.filter(call => call.url.startsWith(prefix)).length, options);
       }
@@ -91,7 +105,7 @@ function app() {
     };
     return calls;
   }
-  return { context, run, get, ready, deferredFetch, routes, documentListeners, timeouts };
+  return { context, run, get, ready, deferredFetch, routes, documentListeners, timeouts, scheme, saved };
 }
 
 // Lets everything that isn't waiting for a response run
@@ -217,20 +231,69 @@ test('Quit all and eject stay off for the system disk', () => {
   assert.match(a.get('status-title').textContent, /system disk/);
 });
 
-test('POST requests carry the session token, which is fetched once', async () => {
+test('The token comes from the address, which then no longer shows it', () => {
+  const saved = {};
+  const a = app({ hash: '#new_token-1', saved: Object.assign(saved, { safeeject_token: 'old' }) });
+  assert.equal(a.run('sessionToken'), 'new_token-1');
+  assert.equal(a.context.shownUrl, '/');
+  assert.equal(saved.safeeject_token, 'new_token-1');
+  // A reload or a second tab has no token in its address
+  assert.equal(app({ hash: '', saved }).run('sessionToken'), 'new_token-1');
+  assert.equal(app({ hash: '#<img src=x>' }).run('sessionToken'), '');
+});
+
+test('A page without a valid token says so once', async () => {
+  const a = app({ hash: '' });
+  a.ready([lock]);
+  a.context.fetch = async () => response({ error: "This page isn't connected to SafeEject." }, 403);
+  await a.run('fetchLocks()');
+  assert.match(a.get('modal-message').textContent, /isn't connected to SafeEject/);
+  a.run('closeModal()');
+  await a.run('fetchLocks()');
+  assert.equal(a.run('modalAction'), null);
+  assert.equal(a.get('btn-safe-eject').disabled, true);
+});
+
+test('Only the system disk is called the system disk', () => {
+  const a = app();
+  for (const [mount, title] of [['/', 'This is your system disk'], ['/Volumes/Work', 'This is an internal disk']]) {
+    a.context.internal = { ...volumeA, mount_point: mount, is_external: false, is_ejectable: false, is_system_root: mount === '/' };
+    a.run("state.selectedVolume = internal; state.lockStatus = 'ready'; updateLockStats()");
+    assert.equal(a.get('status-title').textContent, title);
+    assert.match(a.get('status-message').textContent, /can't be ejected/);
+  }
+});
+
+test('SafeEject can be stopped from the page, but not in the middle of an action', async () => {
+  const a = app();
+  a.ready([lock]);
+  a.run('state.actionInProgress = true');
+  click(a, 'btn-quit');
+  assert.match(toasts(a), /Another action is still running/);
+  a.run('state.actionInProgress = false');
+  let timers = 0;
+  a.context.setInterval = () => ++timers;
+  a.routes({ '/api/quit': count => count === 1 ? response({ error: 'mock failure' }, 400) : response({ success: true }) });
+  await click(a, 'btn-quit');
+  assert.match(toasts(a), /mock failure/);
+  assert.equal(timers, 1);
+  await click(a, 'btn-quit');
+  assert.match(a.get('.window').innerHTML, /SafeEject has stopped/);
+  assert.equal(timers, 1, 'must not keep asking a server that is gone');
+});
+
+test('Every request carries the session token', async () => {
   const a = app();
   const calls = [];
   a.context.fetch = async (url, options) => {
     calls.push({ url, options });
-    return response(url === '/api/session' ? { token: 'test-token' } : { success: true });
+    return response({ success: true, volumes: [] });
   };
   await a.run("postJson('/api/kill', {pid:99999,force:false})");
-  await a.run("postJson('/api/kill', {pid:99998,force:false})");
-  assert.equal(calls.filter(call => call.url === '/api/session').length, 1);
-  for (const call of calls.filter(call => call.url === '/api/kill')) {
-    assert.equal(call.options.headers['X-SafeEject-Token'], 'test-token');
-    assert.equal(call.options.headers['Content-Type'], 'application/json');
-  }
+  await a.run('fetchVolumes()');
+  assert.deepEqual(calls.map(call => call.url), ['/api/kill', '/api/volumes']);
+  for (const call of calls) assert.equal(call.options.headers['X-SafeEject-Token'], 'test-token');
+  assert.equal(calls[0].options.headers['Content-Type'], 'application/json');
 });
 
 test("Quit & eject doesn't eject when a process refuses or the scan fails", async () => {
@@ -400,8 +463,6 @@ test('An action confirmed during a scan waits for the scan instead of being drop
     lockRequests(requests)[0].resolve(scanResult(...locks));
     await scan;
     await settle();
-    requests.find(r => r.url === '/api/session').resolve({ token: 'test-token' });
-    await settle();
     assert.equal(requests.filter(r => r.url === expected).length, 1, `${button} was dropped`);
   }
 });
@@ -526,7 +587,7 @@ test('Quitting a copy or what runs it needs a confirmation, but stays possible',
     assert.equal(calls.length, 0);
     assert.match(a.get('modal-message').textContent, /incomplete files/);
     await a.run('modalAction()');
-    assert.deepEqual(calls.find(call => call.url === '/api/kill').body, { pid: 502, force: false });
+    assert.deepEqual(calls.find(call => call.url === '/api/kill').body, { volume: '/Volumes/A', pid: 502, force: false });
   }
 });
 
@@ -594,7 +655,6 @@ test('Confirming twice while a scan is running acts once and shows that it is wa
     for (let i = 0; i < 6; i++) {
       await settle();
       requests.filter(r => r.url.startsWith('/api/locks?')).forEach(r => r.resolve(scanResult(lock)));
-      requests.filter(r => r.url === '/api/session').forEach(r => r.resolve({ token: 'test-token' }));
     }
     assert.equal(requests.filter(r => r.url === url).length, 1, url);
   }
@@ -631,7 +691,8 @@ test('Requests name the exact processes the user saw', async () => {
   assert.deepEqual(calls.find(call => call.url === '/api/kill_all').body,
     { volume: '/Volumes/A', force: false, pids: [99999], started: { 99999: 'Mon' } });
   await a.run('killProcess("/Volumes/A", state.locks[0], true)');
-  assert.deepEqual(calls.find(call => call.url === '/api/kill').body, { pid: 99999, force: true, started: 'Mon' });
+  assert.deepEqual(calls.find(call => call.url === '/api/kill').body,
+    { volume: '/Volumes/A', pid: 99999, force: true, started: 'Mon' });
 });
 
 test('Something that started using the disk after the dialog is asked about, not quit', async () => {
@@ -741,7 +802,7 @@ test('Selecting another disk while an action waits for the scan stops that actio
     a.run('selectVolume(next)');
     lockRequests(requests).forEach(r => r.resolve({ volume: '/Volumes/B', locks: [lock] }));
     for (let i = 0; i < 5; i++) await settle();
-    assert.ok(!requests.some(r => r.options.method === 'POST' || r.url === '/api/session'), action);
+    assert.ok(!requests.some(r => r.options.method === 'POST'), action);
     assert.match(toasts(a), /Nothing was done.*no longer selected/, action);
     assert.equal(a.run('state.actionInProgress'), false);
   }
@@ -757,7 +818,7 @@ test('A rescan started by hand is waited for before a process is closed', async 
   a.run('fetchLocks()');
   lockRequests(requests)[0].resolve(scanResult(lock));
   await settle();
-  assert.ok(!requests.some(r => r.url === '/api/session'));
+  assert.ok(!requests.some(r => r.options.method === 'POST'));
   lockRequests(requests)[1].resolve(scanResult());
   await settle();
   assert.match(toasts(a), /isn&#39;t using this disk anymore/);
@@ -777,12 +838,12 @@ test('An action without an answer frees the page and says the result is not know
     await settle();
     assert.ok(calls.some(call => call.url === url));
     assert.equal(a.run('state.actionInProgress'), true);
-    a.timeouts.find(timeout => timeout.ms === 180000).callback();
+    a.timeouts.find(timeout => timeout.ms === 330000).callback();
     await settle();
     assert.equal(a.run('state.actionInProgress'), false);
     if (url === '/api/eject') {
       assert.match(a.get('modal-title').textContent, /Don't unplug/);
-      assert.match(a.get('modal-message').textContent, /isn't known whether '\/Volumes\/A' was ejected/);
+      assert.match(a.get('modal-message').textContent, /isn't known whether 'A' was ejected/);
     } else {
       assert.match(toasts(a), /result isn&#39;t known/);
     }
@@ -798,6 +859,548 @@ test('An eject the server refused is not called unknown, a lost connection is', 
     await a.run("ejectVolume('/Volumes/A')");
     assert.equal(/isn't known/.test(a.get('modal-message').textContent), unknown);
   }
+});
+
+test('An ejected disk stays on the page until it is dismissed or another disk is picked', async () => {
+  const system = { name: 'Mac', mount_point: '/', is_system_root: true };
+  for (const leave of ["el.btnStatus.listeners.get('click')()", 'selectVolume(state.volumes[0])']) {
+    const a = app();
+    a.ready([]);
+    a.run('state.volumes = [testVolume]');
+    a.routes({
+      '/api/eject': () => response({ success: true, message: 'mock ejected' }),
+      '/api/volumes': () => response({ volumes: [system] }),
+      '/api/locks?': () => response({ volume: '/', locks: [] }),
+    });
+    assert.equal(await a.run('handleSafeEjectClick()'), true);
+    await a.run('fetchVolumes(true)');
+    assert.equal(a.get('status-title').textContent, "'A' was ejected");
+    assert.match(a.get('status-message').textContent, /unplug the cable now/);
+    assert.match(a.get('status-card').className, /tone-ready/);
+    a.run(leave);
+    await settle();
+    assert.equal(a.run('state.selectedVolume.mount_point'), '/');
+    assert.match(a.get('status-title').textContent, /system disk/);
+    assert.ok(a.get('btn-status').classList.contains('hidden'));
+  }
+});
+
+test('A disk ejected while another one is on the page is announced in a dialog', async () => {
+  const a = app();
+  a.context.volumeB = volumeB;
+  a.ready([]);
+  a.routes({
+    '/api/eject': async () => { a.run('selectVolume(volumeB)'); return response({ success: true, message: 'mock ejected' }); },
+    '/api/volumes': () => response({ volumes: [volumeB] }),
+    '/api/locks?': () => response({ volume: volumeB.mount_point, locks: [] }),
+  });
+  await a.run('handleSafeEjectClick()');
+  assert.equal(a.run('state.selectedVolume.name'), 'B');
+  assert.equal(a.get('modal-title').textContent, "'A' was ejected");
+  assert.ok(a.get('confirm-modal').open);
+});
+
+// Ejects disk A next to the given disks. "tick" runs one refresh with a new disk list.
+async function ejected({ others = [], alsoEjected = [], during = '', paused = false, volume = volumeA } = {}) {
+  const a = app();
+  let refresh;
+  a.context.setInterval = callback => { refresh = callback; return 1; };
+  let volumes = [volume, ...others];
+  a.context.known = volumes;
+  a.context.volumeB = volumeB;
+  a.ready([]);
+  a.run('state.volumes = known; state.selectedVolume = known[0]; startAutoRefresh()');
+  if (paused) click(a, 'btn-auto-refresh');
+  a.routes({
+    '/api/eject': () => {
+      volumes = others.filter(v => !alsoEjected.includes(v.mount_point));
+      a.run(during);
+      return response({ success: true, message: 'You can unplug it now.', also_ejected: alsoEjected });
+    },
+    '/api/volumes': () => typeof volumes === 'function' ? volumes() : response({ volumes }),
+    '/api/locks?': () => response({ volume: a.run('state.selectedVolume.mount_point'), locks: [] }),
+  });
+  await a.run("ejectVolume('/Volumes/A')");
+  const tick = async list => { volumes = list; refresh(); await settle(); };
+  return { a, tick, card: () => a.get('status-title').textContent + ' ' + a.get('status-message').textContent };
+}
+const PROMISE = /unplug the cable now/;
+
+test('A disk that comes back is no longer called safe to unplug', async () => {
+  const photos = { ...volumeB, name: 'Photos', mount_point: '/Volumes/Photos' };
+  const volume = { ...volumeA, uuid: 'UUID-A' };
+  const cases = [
+    // The same path, another path, and another volume of the same disk
+    [{}, volumeA], [{ volume }, { ...volume, name: 'A 2', mount_point: '/Volumes/A 2' }],
+    [{ others: [photos], alsoEjected: ['/Volumes/Photos'] }, photos],
+  ];
+  for (const paused of [false, true]) {
+    for (const [options, back] of cases) {
+      const { a, tick, card } = await ejected({ ...options, paused });
+      assert.match(card(), PROMISE);
+      await tick([back]);
+      assert.equal(a.run('state.selectedVolume.mount_point'), back.mount_point);
+      assert.match(card(), /Ready to eject/);
+      assert.equal(a.run('state.autoRefresh'), !paused);
+    }
+  }
+});
+
+test('A new disk that may be the ejected one ends the promise, a known one does not', async () => {
+  // Copies of a disk can have the same UUID
+  const copy = { ...volumeB, uuid: 'UUID-A' };
+  const { a, tick, card } = await ejected({ others: [copy], volume: { ...volumeA, uuid: 'UUID-A' } });
+  await tick([copy]);
+  assert.match(card(), PROMISE);
+  await tick([copy, { ...volumeB, name: 'C', mount_point: '/Volumes/C' }]);
+  assert.doesNotMatch(card(), PROMISE);
+  assert.match(card(), /'A' was ejected Another disk is connected that wasn't in the list before/);
+  assert.equal(a.run('state.selectedVolume'), null);
+
+  // The disk gets the path of another one that was removed first
+  const next = await ejected({ others: [volumeB] });
+  await next.tick([]);
+  await next.tick([volumeB]);
+  assert.doesNotMatch(next.card(), PROMISE);
+});
+
+test('The dialog about an ejected disk notices that it is back', async () => {
+  for (const [back, expected] of [[volumeA, /'A' is connected again.*Eject it again/],
+    [{ ...volumeA, mount_point: '/Volumes/A 2' }, /'A' was ejected.*Another disk is connected that wasn't in the list before/]]) {
+    for (const paused of [false, true]) {
+      const { a, tick } = await ejected({ others: [volumeB], during: 'selectVolume(volumeB)', paused });
+      const dialog = () => a.get('modal-title').textContent + ' ' + a.get('modal-message').textContent;
+      await tick([volumeB]);
+      assert.match(dialog(), PROMISE);
+      await tick([volumeB, back]);
+      assert.ok(a.get('confirm-modal').open);
+      assert.match(dialog(), expected);
+      assert.doesNotMatch(dialog(), PROMISE);
+      assert.equal(a.run('state.selectedVolume.name'), 'B');
+    }
+  }
+});
+
+test('Without a current disk list the page does not promise that a disk is still disconnected', async () => {
+  const failures = {
+    stopped: () => Promise.reject(new TypeError('Failed to fetch')),
+    failed: () => response({ error: 'mock failure' }, 500),
+    // SafeEject was started again, and this page still has the old token
+    refused: () => response({ error: "This page isn't connected to SafeEject." }, 403),
+    silent: () => new Promise(() => {}),
+  };
+  for (const [name, failure] of Object.entries(failures)) {
+    const { a, tick, card } = await ejected();
+    // After the limit of the list request, which is shorter than usual here
+    const fail = async (page, how) => {
+      page.a.timeouts.length = 0;
+      await page.tick(how);
+      if (how === failures.silent) page.a.timeouts.find(timer => timer.ms === 10000).callback();
+      await settle();
+    };
+    await fail({ a, tick }, failure);
+    assert.match(card(), /'A' was ejected SafeEject doesn't answer, so this page can't tell/, name);
+    assert.equal(a.get('btn-status').textContent, 'Try Again');
+    // An answer that isn't a list doesn't bring the promise back
+    await fail({ a, tick }, failures.refused);
+    assert.match(card(), /can't tell/, name);
+    a.saved.safeeject_token = 'new-token';
+    await tick([]);
+    assert.match(card(), PROMISE);
+    assert.equal(a.run('sessionToken'), 'new-token');
+
+    const behind = await ejected({ others: [volumeB], during: 'selectVolume(volumeB)' });
+    behind.a.run('accessNoticeShown = true');
+    await fail(behind, failure);
+    assert.match(behind.a.get('modal-message').textContent, /can't tell/, name);
+  }
+});
+
+test('A paused page only refreshes for an ejected disk', async () => {
+  const { a, tick } = await ejected({ paused: true, others: [volumeB] });
+  a.run('selectVolume(volumeB)');
+  await settle();
+  a.context.fetch = async url => { throw new Error('Unexpected request: ' + url); };
+  for (let i = 0; i < 4; i++) await tick([]);
+  assert.equal(a.run('state.volumes.length'), 1);
+  assert.equal(a.run('state.offline'), false);
+});
+
+test('Only a clear success counts as ejected, and the log makes no promise', async () => {
+  const { a } = await ejected();
+  assert.equal(a.get('last-action-text').textContent, "'A' was ejected.");
+  const unclear = app();
+  unclear.ready([]);
+  unclear.routes({ '/api/eject': () => response({ message: 'no result' }), '/api/volumes': () => response({ volumes: [volumeA] }),
+    '/api/locks?': () => response(scanResult()) });
+  assert.equal(await unclear.run('handleSafeEjectClick()'), false);
+  assert.match(unclear.get('modal-title').textContent, /Don't unplug/);
+});
+
+test('Connected and removed disks show up by themselves', async () => {
+  const a = app();
+  let tick;
+  a.context.setInterval = callback => { tick = callback; return 1; };
+  a.ready([]);
+  a.run('state.volumes = [testVolume]; startAutoRefresh()');
+  let volumes = [volumeA, volumeB];
+  a.routes({ '/api/volumes': () => response({ volumes }), '/api/locks?': () => response(scanResult()) });
+  const ticks = async count => { for (let i = 0; i < count; i++) { tick(); await settle(); } };
+  await ticks(4);
+  assert.equal(a.run('state.volumes.length'), 2);
+  assert.equal(a.run('state.selectedVolume.name'), 'A');
+  volumes = [volumeB];
+  await ticks(4);
+  assert.equal(a.run('state.selectedVolume'), null);
+  assert.match(a.get('status-title').textContent, /'A' is no longer connected/);
+  assert.ok(!/unplug the cable now/.test(a.get('status-message').textContent));
+});
+
+test('A list that arrives while a disk is being ejected is ignored', async () => {
+  const a = app();
+  a.ready([]);
+  const requests = a.deferredFetch();
+  a.run('state.volumes = [testVolume]; fetchVolumes(true); state.actionInProgress = true');
+  requests[0].resolve({ volumes: [] });
+  await settle();
+  assert.equal(a.run('state.selectedVolume.name'), 'A');
+});
+
+test('A tab without changes scans less often, and a system disk only on request', async () => {
+  const a = app();
+  let tick;
+  a.context.setInterval = callback => { tick = callback; return 1; };
+  a.ready([lock]);
+  a.run('state.volumes = [testVolume]; startAutoRefresh()');
+  let locks = [lock];
+  const calls = a.routes({ '/api/volumes': () => response({ volumes: a.run('state.volumes') }),
+    '/api/locks?': () => response(scanResult(...locks)) });
+  const scansIn = async count => {
+    const before = lockRequests(calls).length;
+    for (let i = 0; i < count; i++) { tick(); await settle(); }
+    return lockRequests(calls).length - before;
+  };
+  assert.equal(await scansIn(8), 6);
+  assert.equal(await scansIn(8), 2);
+  locks = [];
+  await scansIn(4);
+  assert.equal(await scansIn(4), 4, 'a change makes it scan often again');
+  a.run("state.selectedVolume = state.volumes[0] = { name: 'Mac', mount_point: '/', is_system_root: true }");
+  assert.equal(await scansIn(8), 0);
+});
+
+test('When SafeEject cannot be reached the page says so and recovers', async () => {
+  const a = app();
+  a.context.fetch = async () => { throw new TypeError('Failed to fetch'); };
+  await a.run('fetchVolumes()');
+  assert.equal(a.get('status-title').textContent, "SafeEject isn't running");
+  assert.equal(a.get('btn-status').textContent, 'Try Again');
+  assert.ok(!a.get('volume-list').innerHTML.includes('Looking for disks'));
+  a.routes({ '/api/volumes': () => response({ volumes: [volumeA] }), '/api/locks?': () => response(scanResult()) });
+  await click(a, 'btn-status');
+  await settle();
+  assert.equal(a.get('status-title').textContent, 'Ready to eject');
+
+  // Stopped later, with a disk on the page; the new server has a new token
+  const routed = a.context.fetch;
+  a.context.fetch = async () => { throw new TypeError('Failed to fetch'); };
+  await a.run('fetchLocks(true)');
+  assert.equal(a.get('status-title').textContent, "SafeEject isn't running");
+  assert.ok(!a.get('status-message').textContent.includes('Failed to fetch'));
+  assert.match(a.get('last-action-dot').className, /error/);
+  a.context.fetch = routed;
+  a.saved.safeeject_token = 'new-token';
+  await a.run('fetchVolumes(true)');
+  await settle();
+  assert.equal(a.get('status-title').textContent, 'Ready to eject');
+  assert.equal(a.run('sessionToken'), 'new-token');
+});
+
+test('A disk list that fails for another reason shows that reason', async () => {
+  const a = app();
+  a.context.fetch = async () => response({ error: 'mock reason' }, 500);
+  await a.run('fetchVolumes()');
+  assert.match(a.get('status-title').textContent, /disk list couldn't be loaded/);
+  assert.equal(a.get('status-message').textContent, 'mock reason');
+});
+
+test('A scan error stays readable while the next background scan runs', async () => {
+  const a = app();
+  a.ready([]);
+  a.run("state.volumes = [testVolume]; state.lockStatus = 'error'; state.lockError = 'mock reason'");
+  const requests = a.deferredFetch();
+  const scan = a.run('fetchLocks(true)');
+  assert.equal(a.get('status-message').textContent, 'mock reason');
+  requests[0].resolve(scanResult());
+  await scan;
+  assert.equal(a.get('status-title').textContent, 'Ready to eject');
+  a.run("state.lockStatus = 'error'; fetchLocks()");
+  assert.match(a.get('status-title').textContent, /Scanning/);
+});
+
+test('A force quit dialog warns about an open database and offers to keep waiting', async () => {
+  const postgres = { ...lock, name: 'postgres' };
+  const sqlite = { ...lock, kinds: ['database'] };
+  for (const [item, warns] of [[postgres, true], [sqlite, true], [lock, false], [{ ...lock, name: 'postgresql-client' }, false]]) {
+    for (const button of ['quit', 'force', 'eject']) {
+      const a = app();
+      a.ready([item]);
+      a.routes({
+        '/api/kill_all': () => response({ success: false, killed_count: 0, failed_count: 1, skipped_count: 0,
+          failed: [{ name: item.name, pid: item.pid, reason: 'timeout' }] }),
+        '/api/kill': () => response({ success: false, message: 'mock', reason: 'timeout' }, 400),
+        '/api/locks?': () => response(scanResult(item)),
+      });
+      const card = a.get('locks-container').children[0];
+      if (button === 'eject') { click(a, 'btn-safe-eject'); click(a, 'modal-confirm'); }
+      else card.querySelector(button === 'quit' ? '.btn-action-terminate' : '.btn-action-force').listeners.get('click')();
+      for (let i = 0; i < 5; i++) await settle();
+      assert.match(a.get('modal-confirm').textContent, /^Force Quit/);
+      assert.equal(/can corrupt it/.test(a.get('modal-warning').textContent), warns, `${item.name} ${button}`);
+      assert.equal(a.get('modal-warning').classList.contains('hidden'), !warns);
+      if (button !== 'force') assert.equal(a.get('modal-cancel').textContent, warns ? 'Keep Waiting' : 'Cancel');
+    }
+  }
+  const a = app();
+  a.ready([postgres]);
+  assert.ok(a.get('locks-container').children[0].innerHTML.includes('Open database'));
+});
+
+test('Enter does not confirm a dialog that can lose work', () => {
+  const a = app();
+  a.run("openModal({ title: 'x', onConfirm: () => {} })");
+  assert.equal(Element.focused, a.get('modal-cancel'));
+  a.run("closeModal(); openModal({ title: 'x', isDanger: false, onConfirm: () => {} })");
+  assert.equal(Element.focused, a.get('modal-confirm'));
+  // Escape closes the dialog in the browser, without closeModal()
+  a.get('confirm-modal').open = false;
+  a.get('confirm-modal').listeners.get('close')();
+  assert.equal(a.run('modalAction'), null);
+});
+
+test('A force quit that does not work leaves a lasting message', async () => {
+  const failed = { success: false, killed_count: 0, failed_count: 1, skipped_count: 0,
+    failed: [{ name: 'node', pid: 99999, reason: 'timeout', error: 'mock error' }] };
+  for (const button of ['btn-safe-eject', 'btn-kill-all', 'row']) {
+    for (const stillThere of [true, false]) {
+      const a = app();
+      a.ready([lock]);
+      let kills = 0;
+      const calls = a.routes({
+        '/api/kill_all': () => { kills++; return response(failed); },
+        '/api/kill': () => { kills += 2; return response({ success: false, message: 'mock error', reason: 'timeout' }, 400); },
+        '/api/locks?': () => response(scanResult(...(kills > 1 && !stillThere ? [] : [lock]))),
+        '/api/eject': () => response({ success: true, message: 'mock ejected' }),
+        '/api/volumes': () => response({ volumes: [] }),
+      });
+      if (button === 'row') a.get('locks-container').children[0].querySelector('.btn-action-force').listeners.get('click')();
+      else { click(a, button); click(a, 'modal-confirm'); }
+      for (let i = 0; i < 5; i++) await settle();
+      click(a, 'modal-confirm');
+      for (let i = 0; i < 6; i++) await settle();
+      assert.equal(a.get('confirm-modal').open, stillThere, `${button} ${stillThere}`);
+      if (stillThere) {
+        assert.equal(a.get('modal-title').textContent, 'node is still running');
+        assert.match(a.get('modal-message').textContent, /wasn't ejected. Don't unplug it yet/);
+        assert.match(a.get('modal-details').textContent, /mock error/);
+      }
+      assert.equal(calls.some(call => call.url === '/api/eject'), button === 'btn-safe-eject' && !stillThere);
+    }
+  }
+});
+
+test('The processes of one app share a row, and Quit asks that app', async () => {
+  const bundle = '/Applications/Cursor.app/Contents';
+  const helper = { ...lock, pid: 11, name: 'Cursor Helper', executable: `${bundle}/Frameworks/Cursor Helper.app/Contents/MacOS/Cursor Helper`, quits_app: 'Cursor' };
+  const main = { ...lock, pid: 10, name: 'Cursor', executable: `${bundle}/MacOS/Cursor`, quits_app: null };
+  const rows = a => a.get('locks-container').children;
+  const a = app();
+  a.ready([helper, { ...helper, pid: 12, kinds: ['database'] }, lock, main]);
+  assert.equal(rows(a).length, 2);
+  assert.ok(rows(a)[0].innerHTML.includes('3 processes'));
+  assert.ok(rows(a)[0].innerHTML.includes('Open database'));
+  assert.ok(rows(a)[0].innerHTML.includes('Cursor Helper · PID 12'));
+  assert.equal(a.get('count-all').textContent, 4);
+  const calls = a.routes({
+    '/api/kill': () => response({ success: true, message: 'mock quit' }),
+    '/api/locks?': () => response(scanResult(helper, main)),
+  });
+  rows(a)[0].querySelectorAll('.proc-member')[1].querySelector('.btn-action-force').listeners.get('click')();
+  assert.match(a.get('modal-details').textContent, /PID 12/);
+  a.run('closeModal()');
+  rows(a)[0].querySelector('.btn-action-terminate').listeners.get('click')();
+  for (let i = 0; i < 5; i++) await settle();
+  assert.deepEqual(calls.filter(call => call.url === '/api/kill').map(call => call.body), [{ volume: '/Volumes/A', pid: 10, force: false }]);
+
+  // Separate programs from one bundle, or two open copies of an app, are not mixed up
+  a.ready([main, { ...main, pid: 20 }]);
+  assert.equal(rows(a).length, 2);
+  a.ready([main, { ...main, pid: 20 }, helper]);
+  assert.equal(rows(a).length, 3);
+});
+
+test('The theme follows macOS until one is picked with the button', () => {
+  const root = a => a.run('document.documentElement.className');
+  const a = app({ light: true });
+  a.run('applyTheme(state.theme)');
+  assert.equal(root(a), 'light-theme');
+  assert.equal(a.saved.safeeject_theme_choice, undefined);
+  a.scheme.matches = false;
+  a.scheme.changed();
+  assert.equal(root(a), 'dark-theme');
+  click(a, 'btn-theme-toggle');
+  assert.equal(root(a), 'light-theme');
+  a.scheme.changed();
+  assert.equal(root(a), 'light-theme');
+
+  // The script in the page's head picks the same theme before the first paint
+  const html = fs.readFileSync(path.join(__dirname, '../web/index.html'), 'utf8');
+  const [, early] = /<script>([\s\S]*?)<\/script>/.exec(html);
+  for (const options of [{ light: true }, { light: false }, { light: false, saved: a.saved }, { light: true, saved: { ...a.saved } }]) {
+    const b = app(options);
+    b.run('applyTheme(state.theme)');
+    const expected = root(b);
+    b.run("document.documentElement.className = ''");
+    b.run(early);
+    assert.equal(root(b), expected);
+  }
+});
+
+test('The dot next to the last action shows errors and warnings', () => {
+  const a = app();
+  for (const type of ['error', 'warning', 'success']) {
+    a.run(`addLog('x', '${type}')`);
+    assert.equal(a.get('last-action-dot').className, `status-dot ${type}`);
+  }
+});
+
+test('Disk rows are two separate buttons', async () => {
+  const a = app();
+  a.ready([]);
+  a.context.volumeB = volumeB;
+  a.run('state.volumes = [testVolume, volumeB]; renderVolumes()');
+  const [, first, second] = a.get('volume-list').children;
+  assert.match(first.innerHTML, /<button class="volume-select"[^>]*aria-current="true"/);
+  assert.match(first.innerHTML, /<\/button>\s*<button class="[^"]*volume-eject"/);
+  a.deferredFetch();
+  second.querySelector('.volume-select').listeners.get('click')();
+  assert.equal(a.run('state.selectedVolume.name'), 'B');
+});
+
+test('An empty scan is not called proof that nothing uses the disk', async () => {
+  const a = app();
+  a.ready([]);
+  assert.match(a.get('status-message').textContent, /found nothing/);
+  assert.match(a.get('locks-container').innerHTML, /sudo safe-eject --scan &#39;\/Volumes\/A&#39;/);
+  a.routes({ '/api/locks?': () => response({ ...scanResult(), warnings: ['mock warning'], notes: ["'/Volumes/NAS' doesn't respond."] }) });
+  await a.run('fetchLocks()');
+  assert.ok(!/Nothing is using/.test(a.get('locks-container').innerHTML + a.get('status-message').textContent));
+  assert.match(a.get('scan-notes').textContent, /NAS/);
+  assert.ok(!a.get('status-message').textContent.includes('NAS'));
+});
+
+test('The other volumes of a disk are named before and after an eject', async () => {
+  const projects = { ...volumeA, name: 'Projects', mount_point: '/Volumes/Projects 1' };
+  const also = { also_ejects: ['/Volumes/Projects 1'] };
+  for (const locks of [[], [{ ...lock, volumes: ['/Volumes/Projects 1'] }]]) {
+    const a = app();
+    a.context.known = [volumeA, projects];
+    a.run('state.volumes = known');
+    a.ready(locks);
+    let volumes = [volumeA, projects];
+    const calls = a.routes({
+      '/api/locks?': () => response({ ...scanResult(...(calls.some(c => c.url === '/api/kill_all') ? [] : locks)), ...also }),
+      '/api/kill_all': () => response({ success: true, killed_count: 1, failed_count: 0, skipped_count: 0, failed: [] }),
+      '/api/eject': () => { volumes = []; return response({ success: true, message: 'mock ejected', also_ejected: also.also_ejects }); },
+      '/api/volumes': () => response({ volumes }),
+    });
+    await a.run('fetchLocks()');
+    assert.match(a.get('scan-notes').textContent, /'Projects' is on the same disk/);
+    click(a, 'btn-safe-eject');
+    assert.ok(!calls.some(call => call.url === '/api/eject'), 'asks first');
+    assert.match(a.get('modal-message').textContent, /'Projects' is on the same disk and will be ejected too/);
+    if (locks.length) {
+      assert.match(a.get('modal-details').textContent, /uses 'Projects'/);
+      assert.ok(a.get('locks-container').children[0].innerHTML.includes('uses &#39;Projects&#39; on the same disk'));
+    }
+    click(a, 'modal-confirm');
+    for (let i = 0; i < 6; i++) await settle();
+    assert.equal(a.get('status-title').textContent, "'A' and 'Projects' were ejected");
+  }
+});
+
+test('The program SafeEject runs in is never offered to be closed', () => {
+  const shell = { ...lock, runs_work: 'SafeEject', advice: 'SafeEject was started from zsh.' };
+  const a = app();
+  a.ready([shell, { ...lock, pid: 5 }]);
+  const markup = a.get('locks-container').children[0].innerHTML;
+  assert.ok(markup.includes('Runs SafeEject') && !markup.includes('Still copying'));
+  assert.ok(!markup.includes('btn-action-terminate') && !markup.includes('btn-action-force'));
+  assert.ok(!a.get('btn-safe-eject').innerHTML.includes('Quit'));
+  const calls = a.routes({});
+  click(a, 'btn-safe-eject');
+  assert.match(a.get('modal-details').textContent, /started from zsh/);
+  click(a, 'modal-confirm');
+  assert.equal(calls.length, 0);
+  click(a, 'btn-kill-all');
+  assert.match(a.get('modal-message').textContent, /The program SafeEject runs in and macOS services are left alone/);
+});
+
+test('Quitting the browser that may show this page is announced', () => {
+  const browser = { ...lock, name: 'Google Chrome', is_browser: true, advice: 'If this page is open in Google Chrome, it closes.' };
+  const a = app();
+  a.ready([browser]);
+  for (const button of ['btn-safe-eject', 'btn-kill-all']) {
+    click(a, button);
+    assert.match(a.get('modal-warning').textContent, /page is open in Google Chrome/);
+  }
+  a.run('closeModal()');
+  const calls = a.routes({});
+  a.get('locks-container').children[0].querySelector('.btn-action-terminate').listeners.get('click')();
+  assert.match(a.get('modal-message').textContent, /page is open in Google Chrome/);
+  assert.equal(calls.length, 0);
+});
+
+test('A service that starts again shows how to stop it', async () => {
+  const result = { name: 'postgres', pid: 99999, reason: 'restarted', error: 'Stop it with: brew services stop postgresql' };
+  for (const button of ['.btn-action-terminate', '.btn-action-force', 'btn-safe-eject']) {
+    const a = app();
+    a.ready([{ ...lock, name: 'postgres' }]);
+    let killed = false;
+    a.routes({
+      '/api/kill_all': () => { killed = true; return response({ success: false, killed_count: 0, failed_count: 1, skipped_count: 0, failed: [result] }); },
+      '/api/kill': () => { killed = true; return response({ success: false, message: result.error, reason: 'restarted' }, 400); },
+      '/api/locks?': () => response(scanResult({ ...lock, name: 'postgres', pid: killed ? 7 : 99999 })),
+    });
+    if (button.startsWith('.')) a.get('locks-container').children[0].querySelector(button).listeners.get('click')();
+    else click(a, button);
+    if (button !== '.btn-action-terminate') click(a, 'modal-confirm');
+    for (let i = 0; i < 6; i++) await settle();
+    assert.ok(a.get('confirm-modal').open);
+    assert.match(a.get('modal-details').textContent, /brew services stop/);
+  }
+});
+
+test('A disk that may still be written to gets the lasting warning', async () => {
+  const a = app();
+  a.ready([]);
+  a.routes({
+    '/api/eject': () => response({ success: false, stage: 'still_writing', message: "Don't unplug the cable yet. It may still be writing." }),
+    '/api/volumes': () => response({ volumes: [volumeA] }),
+    '/api/locks?': () => response(scanResult()),
+  });
+  assert.equal(await a.run('handleSafeEjectClick()'), false);
+  assert.match(a.get('modal-title').textContent, /Don't unplug/);
+  assert.match(a.get('modal-message').textContent, /still be writing/);
+  assert.notEqual(a.run('state.gone?.ejected'), true);
+});
+
+test('Finder keeps its own advice, because a copy may be running', () => {
+  const a = app();
+  a.ready([{ ...systemLock, name: 'Finder', advice: 'Check that no copy is running.' }]);
+  assert.match(a.get('status-message').textContent, /Check that no copy is running/);
+  const markup = a.get('locks-container').children[0].innerHTML;
+  assert.ok(markup.includes('Check that no copy is running.') && !markup.includes('you can leave it alone'));
 });
 
 (async () => {

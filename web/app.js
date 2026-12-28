@@ -3,6 +3,9 @@
  * Shows what keeps a disk busy, why, and lets the user quit it and eject.
  */
 
+// Only a theme picked with the button is saved. index.html reads the same key.
+const THEME_KEY = 'safeeject_theme_choice';
+
 // App state
 const state = {
   volumes: [],
@@ -13,9 +16,20 @@ const state = {
   isLocksLoading: false,
   scan: null,
   warnings: [],
+  // Remarks that don't change the result, and the other volumes of the same disk
+  notes: [],
+  alsoEjects: [],
   locksRequestId: 0,
   locksController: null,
   volumesRequestId: 0,
+  volumesLoading: false,
+  volumesError: '',
+  // The server can't be reached at all
+  offline: false,
+  // The last disk list didn't arrive, for whatever reason
+  listFailed: false,
+  // The disk that was just ejected, or that disappeared; shown until it is dismissed
+  gone: null,
   actionInProgress: false,
   activeCategory: 'all',
   searchQuery: '',
@@ -25,11 +39,15 @@ const state = {
   autoRefresh: true,
   refreshTimer: null,
   refreshIntervalMs: 3000,
+  refreshTicks: 0,
+  unchangedScans: 0,
   // The server gives up on each of its commands sooner than this
   scanLimitMs: 45000,
+  // A disk list that decides whether a cable can be unplugged has to be recent
+  promiseLimitMs: 10000,
   // Longer than the slowest eject, and than macOS waits for an administrator password
-  actionLimitMs: 180000,
-  theme: readSavedTheme() || (globalThis.matchMedia?.('(prefers-color-scheme: light)')?.matches ? 'light' : 'dark'),
+  actionLimitMs: 330000,
+  theme: readSavedTheme() || systemTheme(),
 };
 
 // DOM elements
@@ -46,12 +64,14 @@ const el = {
   statusIcon: document.getElementById('status-icon'),
   statusTitle: document.getElementById('status-title'),
   statusMessage: document.getElementById('status-message'),
+  scanNotes: document.getElementById('scan-notes'),
   spotlightRow: document.getElementById('spotlight-row'),
   spotlightText: document.getElementById('spotlight-text'),
   btnSpotlight: document.getElementById('btn-spotlight'),
   locksContainer: document.getElementById('locks-container'),
   btnRefreshVolumes: document.getElementById('btn-refresh-volumes'),
   btnRefreshLocks: document.getElementById('btn-refresh-locks'),
+  btnStatus: document.getElementById('btn-status'),
   btnKillAll: document.getElementById('btn-kill-all'),
   btnSafeEject: document.getElementById('btn-safe-eject'),
   btnAutoRefresh: document.getElementById('btn-auto-refresh'),
@@ -73,12 +93,14 @@ const el = {
   },
   logToggle: document.getElementById('log-toggle'),
   logContent: document.getElementById('log-content'),
+  lastActionDot: document.getElementById('last-action-dot'),
   lastActionText: document.getElementById('last-action-text'),
   drawerArrow: document.querySelector('.drawer-arrow'),
   modal: document.getElementById('confirm-modal'),
   modalIcon: document.querySelector('.modal-icon'),
   modalTitle: document.getElementById('modal-title'),
   modalMessage: document.getElementById('modal-message'),
+  modalWarning: document.getElementById('modal-warning'),
   modalDetails: document.getElementById('modal-details'),
   modalConfirm: document.getElementById('modal-confirm'),
   modalCancel: document.getElementById('modal-cancel'),
@@ -133,10 +155,11 @@ const KIND_LABELS = {
   copy: 'Still copying',
   vm: 'Running VM',
   image: 'Attached image',
+  self: 'Runs SafeEject',
 };
 
 const KIND_SHORT = {
-  cwd: 'cwd', program: 'program', mapped: 'mapped', database: 'database', directory: 'folder', file: 'file',
+  cwd: 'folder in use', program: 'program', mapped: 'mapped', database: 'database', directory: 'folder', file: 'file',
 };
 
 // Static, trusted markup: these strings never contain data from the scan
@@ -158,10 +181,20 @@ const HINTS = {
 
 function readSavedTheme() {
   try {
-    return localStorage.getItem('safeeject_theme');
+    const theme = localStorage.getItem(THEME_KEY);
+    return theme === 'light' || theme === 'dark' ? theme : null;
   } catch {
     return null;
   }
+}
+
+function systemTheme() {
+  return globalThis.matchMedia?.('(prefers-color-scheme: light)')?.matches ? 'light' : 'dark';
+}
+
+// A screen reader reads the status again whenever its text is replaced
+function setText(node, text) {
+  if (node.textContent !== text) node.textContent = text;
 }
 
 function escapeHtml(value) {
@@ -169,8 +202,8 @@ function escapeHtml(value) {
   return String(value).replace(/[&<>"']/g, char => replacements[char]);
 }
 
-function plural(count, word) {
-  return `${count} ${word}${count === 1 ? '' : 'es'}`;
+function plural(count, word, ending = 'es') {
+  return `${count} ${word}${count === 1 ? '' : ending}`;
 }
 
 function canEject(vol) {
@@ -234,19 +267,69 @@ function isWork(lock) {
   return lock.category_id in WORK_ICONS;
 }
 
+// Database servers keep their data in files with all kinds of names
+const DATABASE_SERVERS = /^(postgres|mysqld|mariadbd|mongod|redis-server)(?![\w-])/i;
+
+function holdsDatabase(lock) {
+  return (lock.kinds || []).includes('database') || DATABASE_SERVERS.test(lock.name);
+}
+
+// The extra warning in a force quit dialog, or '' when no database is involved
+function databaseWarning(locks) {
+  const names = [...new Set(locks.filter(holdsDatabase).map(lock => lock.name))];
+  if (names.length === 0) return '';
+  return `${names.join(', ')} ${names.length === 1 ? 'has' : 'have'} a database open. A force quit can corrupt it.`;
+}
+
+// The program SafeEject was started from: closing it would stop SafeEject as well
+function runsThisTool(lock) {
+  return lock.runs_work === 'SafeEject';
+}
+
+const nfc = path => path.normalize('NFC');
+
+function volumeName(path) {
+  const same = v => nfc(v.mount_point) === nfc(path);
+  return state.volumes.find(same)?.name || path.split('/').pop();
+}
+
+function listNames(names) {
+  const quoted = names.map(name => `'${name}'`);
+  return quoted.length < 2 ? quoted.join('') : `${quoted.slice(0, -1).join(', ')} and ${quoted[quoted.length - 1]}`;
+}
+
+// Names the volume a program uses when that is only another volume of the same disk
+function otherVolume(lock) {
+  const paths = lock.volumes || [];
+  const selected = state.selectedVolume && nfc(state.selectedVolume.mount_point);
+  return paths.length === 0 || paths.some(path => nfc(path) === selected) ? '' : volumeName(paths[0]);
+}
+
+function alsoEjectsText() {
+  const count = state.alsoEjects.length;
+  if (count === 0) return '';
+  return `${listNames(state.alsoEjects.map(volumeName))} ${count === 1 ? 'is' : 'are'} on the same disk and will be ejected too.`;
+}
+
+// Quitting the browser that shows this page would hide how the eject went
+function browserWarning(locks) {
+  return [...new Set(locks.filter(lock => lock.is_browser && lock.advice && !lock.runs_work).map(lock => lock.advice))].join(' ');
+}
+
 // What "Quit All" closes: not the unfinished work, nor what would take it down
 function closableLocks() {
   return blockingLocks().filter(lock => !isWork(lock) && !lock.runs_work);
 }
 
 function describeLock(lock) {
-  return `${lock.name} (PID ${lock.pid})${lock.quits_app ? `, quits ${lock.quits_app}` : ''}`;
+  const other = otherVolume(lock);
+  return `${lock.name} (PID ${lock.pid})${lock.quits_app ? `, quits ${lock.quits_app}` : ''}${other ? `, uses '${other}'` : ''}`;
 }
 
 function setActionInProgress(active) {
   state.actionInProgress = active;
   if (active) stopAutoRefresh();
-  else if (state.autoRefresh) startAutoRefresh();
+  else startAutoRefresh();
   updateLockStats();
   renderSpotlight();
   renderLocks();
@@ -268,17 +351,19 @@ function originText(lock) {
 }
 
 function lockHint(lock) {
-  if (lock.is_system) return { kind: 'system', html: HINTS.system };
+  if (lock.is_system) return { kind: 'system', html: lock.advice ? escapeHtml(lock.advice) : HINTS.system };
   if (isWork(lock)) {
     return { kind: lock.category_id, html: `${escapeHtml(lock.advice || '')} ${HINTS[lock.category_id]}` };
   }
   if (lock.runs_work) {
-    return { kind: 'copy', html: escapeHtml(lock.advice || '') };
+    return { kind: runsThisTool(lock) ? 'self' : 'copy', html: escapeHtml(lock.advice || '') };
   }
   const kinds = lock.kinds || [];
-  const kind = KIND_PRIORITY.find(k => kinds.includes(k)) || 'file';
+  let kind = KIND_PRIORITY.find(k => kinds.includes(k)) || 'file';
+  // A server that only runs from this disk can keep its data somewhere else
+  if (holdsDatabase(lock) && kinds.some(k => k !== 'program')) kind = 'database';
   if (kind === 'cwd') return { kind, html: lock.category_id === 'terminal' ? HINTS.cwdTerminal : HINTS.cwd };
-  return { kind, html: HINTS[kind] };
+  return { kind, html: `${HINTS[kind]} ${escapeHtml(browserWarning([lock]))}`.trim() };
 }
 
 // Dims the volume's own mount path so the part that matters stands out
@@ -311,55 +396,89 @@ function addLog(message, type = 'info') {
   entry.textContent = `[${time}] ${message}`;
   el.logContent.prepend(entry);
   el.lastActionText.textContent = message;
+  el.lastActionDot.className = `status-dot ${type}`;
 }
 
 // Alert dialog
 let modalAction = null;
-function openModal({ title, message, details, confirmText, isDanger = true, isNotice = false, onConfirm }) {
+// The disk an open dialog says can be unplugged, as made by departed()
+let modalGone = null;
+function openModal({ title, message, warning, details, confirmText, cancelText, isDanger = true, isNotice = false,
+  isSuccess = false, gone = null, onConfirm }) {
+  modalGone = gone;
   el.modal.classList.toggle('notice', isNotice);
-  el.modalIcon.innerHTML = isNotice ? ICONS.alert : ICONS.eject;
+  el.modal.classList.toggle('success', isSuccess);
+  el.modalIcon.innerHTML = isSuccess ? ICONS.check : isNotice ? ICONS.alert : ICONS.eject;
   el.modalCancel.classList.toggle('hidden', isNotice);
+  el.modalCancel.textContent = cancelText || 'Cancel';
   el.modalTitle.textContent = title;
   el.modalMessage.textContent = message;
+  el.modalWarning.textContent = warning || '';
+  el.modalWarning.classList.toggle('hidden', !warning);
   el.modalDetails.textContent = details || '';
   el.modalDetails.style.display = details ? 'block' : 'none';
   el.modalConfirm.textContent = confirmText || 'Confirm';
   el.modalConfirm.className = isDanger ? 'btn btn-danger' : 'btn btn-primary';
   modalAction = onConfirm;
-  el.modal.classList.remove('hidden');
-  el.modalConfirm.focus?.();
+  if (!el.modal.open) el.modal.showModal();
+  // Pressing Enter out of habit must not lose anyone's work
+  (isDanger ? el.modalCancel : el.modalConfirm).focus();
 }
 
-// A warning that stays until it is dismissed, unlike a toast
-function openNotice({ title, message, details }) {
-  openModal({ title, message, details, confirmText: 'OK', isDanger: false, isNotice: true, onConfirm: () => {} });
+// A message that stays until it is dismissed, unlike a toast
+function openNotice({ title, message, details, isSuccess, gone }) {
+  openModal({ title, message, details, confirmText: 'OK', isDanger: false, isNotice: true, isSuccess, gone, onConfirm: () => {} });
 }
 
 function closeModal() {
-  el.modal.classList.add('hidden');
   modalAction = null;
+  modalGone = null;
+  if (el.modal.open) el.modal.close();
 }
 
 // --- THEME ---
 
 function applyTheme(theme) {
   state.theme = theme;
-  document.body.className = theme === 'light' ? 'light-theme' : 'dark-theme';
+  document.documentElement.className = `${theme}-theme`;
   el.themeIcon.innerHTML = theme === 'light' ? ICONS.moon : ICONS.sun;
-  try {
-    localStorage.setItem('safeeject_theme', theme);
-  } catch {
-    // The theme just won't be remembered
-  }
 }
 
 el.btnThemeToggle.addEventListener('click', () => {
   applyTheme(state.theme === 'light' ? 'dark' : 'light');
+  try {
+    // Going back to the system's own theme also means following it again
+    if (state.theme === systemTheme()) localStorage.removeItem(THEME_KEY);
+    else localStorage.setItem(THEME_KEY, state.theme);
+  } catch {
+    // The theme just won't be remembered
+  }
+});
+
+globalThis.matchMedia?.('(prefers-color-scheme: light)')?.addEventListener?.('change', () => {
+  if (!readSavedTheme()) applyTheme(systemTheme());
 });
 
 // --- API ---
 
-let sessionTokenPromise = null;
+// SafeEject opens the page with the token of this launch after the "#". It is kept for this
+// browser, so a reload or a second tab works too, and taken out of the address bar.
+function readSessionToken() {
+  const token = /^#([\w-]+)$/.exec(globalThis.location?.hash || '')?.[1];
+  try {
+    if (!token) return localStorage.getItem('safeeject_token') || '';
+    localStorage.setItem('safeeject_token', token);
+    history.replaceState(null, '', location.pathname);
+  } catch {
+    // Without storage the token has to stay in the address
+  }
+  return token || '';
+}
+
+let sessionToken = readSessionToken();
+let accessNoticeShown = false;
+// Pasting the current address into an old tab only changes the "#" part
+globalThis.addEventListener?.('hashchange', () => location.reload());
 
 // Nothing on the page may wait forever for an answer
 function withLimit(promise, ms, message, onLimit) {
@@ -373,10 +492,22 @@ function withLimit(promise, ms, message, onLimit) {
 }
 
 async function requestJson(path, options = {}) {
-  const res = await fetch(path, options);
+  // When SafeEject was started again, the tab it opened has saved the new token
+  if (state.offline || state.listFailed) sessionToken = readSessionToken() || sessionToken;
+  let res;
+  try {
+    res = await fetch(path, { ...options, headers: { ...options.headers, 'X-SafeEject-Token': sessionToken } });
+  } catch (err) {
+    if (err.name === 'AbortError') throw err;
+    throw Object.assign(new Error("SafeEject isn't running. Start it again in Terminal."), { unreachable: true });
+  }
+  state.offline = false;
   const data = await res.json();
   if (!res.ok) {
-    if (res.status === 403) sessionTokenPromise = null;
+    if (res.status === 403 && !accessNoticeShown) {
+      accessNoticeShown = true;
+      openNotice({ title: "This page can't use SafeEject", message: data.error });
+    }
     throw Object.assign(new Error(data.message || data.error || `HTTP ${res.status}`), { data });
   }
   return data;
@@ -385,20 +516,10 @@ async function requestJson(path, options = {}) {
 // An error without an answer from the server gets "unknown": the action may still have
 // happened, or still be running.
 async function postJson(path, payload) {
-  if (!sessionTokenPromise) {
-    sessionTokenPromise = withLimit(requestJson('/api/session'), state.scanLimitMs, "SafeEject didn't answer.").then(data => {
-      if (typeof data.token !== 'string' || !data.token) throw new Error("Couldn't get a session token.");
-      return data.token;
-    }).catch(err => {
-      sessionTokenPromise = null;
-      throw err;
-    });
-  }
-  const token = await sessionTokenPromise;
   try {
     return await withLimit(requestJson(path, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-SafeEject-Token': token },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }), state.actionLimitMs, "SafeEject didn't answer in time, so the result isn't known. Rescan before you try again.");
   } catch (err) {
@@ -416,22 +537,129 @@ async function fetchStatus() {
   }
 }
 
-async function fetchVolumes() {
+function goOffline(err) {
+  if (!state.offline) addLog(err.message, 'error');
+  state.offline = true;
+}
+
+async function fetchVolumes(isBackground = false) {
+  // While a disk is being ejected, the list is about to change anyway
+  if (isBackground && (state.volumesLoading || state.actionInProgress)) return false;
   const requestId = ++state.volumesRequestId;
+  const wasOffline = state.offline;
+  state.volumesLoading = true;
+  const controller = new AbortController();
   try {
-    const data = await withLimit(requestJson('/api/volumes'), state.scanLimitMs, "SafeEject didn't answer.");
-    if (requestId !== state.volumesRequestId) return false;
-    state.volumes = data.volumes || [];
-    const current = state.volumes.find(v => v.mount_point === state.selectedVolume?.mount_point);
-    const next = current || state.volumes.find(v => v.is_external) || state.volumes[0] || null;
-    selectVolume(next);
+    const data = await withLimit(requestJson('/api/volumes', { signal: controller.signal }),
+      unplugPromise() ? state.promiseLimitMs : state.scanLimitMs, "SafeEject didn't answer.", () => controller.abort());
+    if (requestId !== state.volumesRequestId || (isBackground && state.actionInProgress)) return false;
+    state.volumesError = '';
+    state.listFailed = false;
+    showVolumes(data.volumes || []);
+    if (wasOffline && state.lockStatus === 'error') fetchLocks();
     return true;
   } catch (err) {
     if (requestId !== state.volumesRequestId) return false;
-    addLog(`Couldn't load disks: ${err.message}`, 'error');
-    showToast("Couldn't load the disk list.", 'error');
+    state.listFailed = true;
+    if (modalGone) openNotice({ title: ejectedTitle(modalGone.names), message: CANT_TELL });
+    if (state.volumes.length === 0) state.volumesError = err.message;
+    if (err.unreachable) {
+      goOffline(err);
+    } else if (!isBackground) {
+      addLog(`Couldn't load disks: ${err.message}`, 'error');
+      if (state.volumes.length > 0) showToast("Couldn't load the disk list.", 'error');
+    }
+    if (state.volumes.length === 0) renderVolumes();
+    updateLockStats();
     return false;
+  } finally {
+    if (requestId === state.volumesRequestId) state.volumesLoading = false;
   }
+}
+
+function defaultVolume() {
+  return state.volumes.find(v => v.is_external) || state.volumes[0] || null;
+}
+
+// Puts a new disk list on the page. The selected disk stays selected; when it is gone,
+// the page says so instead of quietly moving on to another disk.
+function showVolumes(volumes) {
+  const changed = JSON.stringify(volumes) !== JSON.stringify(state.volumes);
+  state.volumes = volumes;
+  if (modalGone) {
+    const { back, isNew } = connectedSince(modalGone, volumes);
+    if (back) openNotice({ title: `'${back.name}' is connected again`, message: 'Eject it again before you unplug the cable.' });
+    else if (isNew) openNotice({ title: ejectedTitle(modalGone.names), message: MAY_BE_BACK });
+  }
+  if (state.selectedVolume) {
+    const current = volumes.find(v => v.mount_point === state.selectedVolume.mount_point);
+    if (!current) {
+      showGone(departed([state.selectedVolume], volumes));
+    } else if (changed) {
+      state.selectedVolume = current;
+      renderVolumes();
+      renderDiskHeader();
+    }
+    updateLockStats();
+  } else if (state.gone) {
+    // Connected again: it's no longer true that it can be unplugged
+    const { back, isNew } = connectedSince(state.gone, volumes);
+    if (back) {
+      addLog(`'${back.name}' is connected again.`);
+      return selectVolume(back);
+    }
+    if (isNew) state.gone.mayBeBack = true;
+    renderVolumes();
+    updateLockStats();
+  } else {
+    selectVolume(defaultVolume());
+  }
+}
+
+function ejectedTitle(names) {
+  return `${listNames(names)} ${names.length === 1 ? 'was' : 'were'} ejected`;
+}
+
+const UNPLUG_NOW = 'You can unplug the cable now. If another disk uses the same cable, eject that one first.';
+const MAY_BE_BACK = "Another disk is connected that wasn't in the list before. If it's the same one, eject it again before you unplug the cable.";
+const CANT_TELL = "SafeEject doesn't answer, so this page can't tell whether the disk was connected again.";
+
+// Remembers the volumes of a disk that is gone, by the names they had then, together with
+// what else is connected. That is how the disk is noticed when it comes back, even when
+// macOS gives it another name because the old one is taken.
+function departed(volumes, connected) {
+  const paths = volumes.map(v => nfc(v.mount_point));
+  return {
+    name: volumes[0].name,
+    names: volumes.map(v => v.name),
+    paths,
+    uuids: volumes.map(v => v.uuid).filter(Boolean),
+    connected: new Map(connected.filter(v => !paths.includes(nfc(v.mount_point))).map(v => [nfc(v.mount_point), v.uuid])),
+  };
+}
+
+// Compares a new disk list with what was connected when a disk left. "back" is a volume of
+// that disk. Any other new volume can still be on it, such as a partition that wasn't mounted.
+function connectedSince(gone, volumes) {
+  const isKnown = v => gone.connected.has(nfc(v.mount_point)) && gone.connected.get(nfc(v.mount_point)) === v.uuid;
+  const added = volumes.filter(v => !v.is_system_root && !isKnown(v));
+  // A path that is free now can be given to the disk that left
+  gone.connected = new Map(volumes.filter(v => !added.includes(v)).map(v => [nfc(v.mount_point), v.uuid]));
+  const back = added.find(v => gone.paths.includes(nfc(v.mount_point)) || gone.uuids.includes(v.uuid));
+  return { back, isNew: added.length > 0 };
+}
+
+// The disk the page says can be unplugged right now, or null. As long as there is one, the
+// disk list is kept up to date, because the disk can be connected again at any moment.
+function unplugPromise() {
+  if (modalGone) return modalGone;
+  return state.gone?.ejected && !state.gone.mayBeBack && !state.selectedVolume ? state.gone : null;
+}
+
+function showGone(gone, ejected = false) {
+  state.gone = { ...gone, ejected };
+  selectVolume(null);
+  el.statusCard.scrollIntoView?.({ block: 'nearest' });
 }
 
 function fetchLocks(isBackground = false) {
@@ -447,11 +675,14 @@ async function scanLocks(isBackground) {
   const controller = new AbortController();
   state.locksController = controller;
   state.isLocksLoading = true;
-  if (state.lockStatus !== 'ready') state.lockStatus = 'loading';
+  if (!isBackground) state.unchangedScans = 0;
+  // An error stays readable until a background scan has something new to say
+  const failedBefore = isBackground && state.lockStatus === 'error' ? state.lockError : null;
+  if (state.lockStatus !== 'ready' && failedBefore === null) state.lockStatus = 'loading';
   // Redrawing an unchanged list would swallow a click that is just being made
   const shown = state.lockStatus === 'ready' ? JSON.stringify(state.locks) : null;
   updateLockStats();
-  if (shown === null) renderLocks();
+  if (shown === null && failedBefore === null) renderLocks();
   const isCurrent = () => requestId === state.locksRequestId
     && state.selectedVolume?.mount_point === vol.mount_point;
 
@@ -464,8 +695,11 @@ async function scanLocks(isBackground) {
     if (data.volume !== vol.mount_point || !Array.isArray(data.locks)) {
       throw new Error("The scan result doesn't match the selected disk.");
     }
+    state.unchangedScans = JSON.stringify(data.locks) === shown ? state.unchangedScans + 1 : 0;
     state.locks = data.locks;
     state.warnings = data.warnings || [];
+    state.notes = data.notes || [];
+    state.alsoEjects = data.also_ejects || [];
     state.lockStatus = 'ready';
     state.lockError = '';
 
@@ -478,9 +712,14 @@ async function scanLocks(isBackground) {
     state.locks = [];
     state.lockStatus = 'error';
     state.lockError = err.message;
-    if (!isBackground) {
+    state.unchangedScans = err.message === failedBefore ? state.unchangedScans + 1 : 0;
+    if (err.unreachable) {
+      goOffline(err);
+    } else if (!isBackground) {
       addLog(`Scan failed: ${err.message}`, 'error');
     }
+    // The disk may have been ejected in Finder or unplugged
+    if (failedBefore === null && !err.unreachable) fetchVolumes(true);
     return false;
   } finally {
     if (isCurrent()) {
@@ -529,6 +768,21 @@ async function setSpotlight(vol, enabled) {
   }
 }
 
+// Closing the tab leaves SafeEject running in its terminal window; this stops it
+async function quitSafeEject() {
+  if (state.actionInProgress) return sayNothingDone(blockedReason());
+  setActionInProgress(true);
+  try {
+    await postJson('/api/quit', {});
+  } catch (err) {
+    showToast(err.message, 'error');
+    setActionInProgress(false);
+    return;
+  }
+  // The page stays marked as busy, so it doesn't ask the stopped server for anything
+  document.querySelector('.window').innerHTML = listEmpty(ICONS.check, 'SafeEject has stopped', 'You can close this tab now.');
+}
+
 async function revealFile(path) {
   try {
     const data = await postJson('/api/reveal', { path });
@@ -553,7 +807,7 @@ async function killProcess(volumePath, lock, force = false) {
       sayNothingDone(problem);
       return null;
     }
-    const data = await postJson('/api/kill', { pid, force, started });
+    const data = await postJson('/api/kill', { volume: volumePath, pid, force, started });
     showToast(data.message, 'success');
     addLog(data.message, 'success');
     await fetchLocks(true);
@@ -568,19 +822,60 @@ async function killProcess(volumePath, lock, force = false) {
   }
 }
 
+const KEEP_WAITING = ' It may still be finishing its work. If you wait, it leaves the list once it has quit.';
+
+async function forceQuitProcess(volumePath, lock) {
+  const vol = state.selectedVolume;
+  const result = await killProcess(volumePath, lock, true);
+  if (result && !result.success) showStuck(vol, [{ ...lock, reason: result.reason, error: result.message }]);
+}
+
+// A background service comes back with a new PID each time; its error says how to stop it
+function showRestarted(vol, items) {
+  openNotice({
+    title: items.length === 1 ? `${items[0].name} started again` : `${items.length} programs started again`,
+    message: `macOS starts it again each time it quits, so '${vol.name}' is still in use and wasn't ejected.`,
+    details: items.map(item => item.error).join('\n'),
+  });
+}
+
+// Even a force quit can fail, for example when a program waits for a disk that stopped
+// responding. Returns false when they have quit after all.
+function showStuck(vol, failed) {
+  const stuck = diskProblem(vol.mount_point) ? failed
+    : failed.filter(item => state.locks.some(lock => lock.pid === item.pid));
+  const restarted = failed.filter(item => item.reason === 'restarted');
+  if (restarted.length > 0) {
+    showRestarted(vol, restarted);
+    return true;
+  }
+  if (stuck.length === 0) return false;
+  openNotice({
+    title: stuck.length === 1 ? `${stuck[0].name} is still running` : `${stuck.length} programs are still running`,
+    message: `The force quit didn't work, so '${vol.name}' wasn't ejected. Don't unplug it yet. `
+      + 'If this keeps happening, shut down the Mac and unplug the disk after that.',
+    details: stuck.map(item => `${item.name} (PID ${item.pid})${item.error ? `: ${item.error}` : ''}`).join('\n'),
+  });
+  return true;
+}
+
 // Quits one process. A force quit is only offered when it ignored the request; an
 // app that is still open may be waiting for an answer about unsaved work.
 async function quitProcess(volumePath, lock) {
+  const vol = state.selectedVolume;
   const result = await killProcess(volumePath, lock, false);
+  if (result?.reason === 'restarted') return showRestarted(vol, [{ name: lock.name, error: result.message }]);
   if (!result || result.success || !state.locks.some(l => l.pid === lock.pid)) return;
   const name = lock.quits_app || lock.name;
   if (result.reason === 'timeout') {
     openModal({
       title: `${lock.name} didn't quit`,
-      message: 'It ignored the normal quit request. Force quit it? Unsaved work in it will be lost.',
+      message: `It ignored the normal quit request. Force quit it? Unsaved work in it will be lost.${holdsDatabase(lock) ? KEEP_WAITING : ''}`,
+      warning: databaseWarning([lock]),
       details: `PID ${lock.pid}`,
       confirmText: 'Force Quit',
-      onConfirm: () => killProcess(volumePath, lock, true),
+      cancelText: holdsDatabase(lock) ? 'Keep Waiting' : '',
+      onConfirm: () => forceQuitProcess(volumePath, lock),
     });
   } else if (result.reason === 'waiting') {
     openModal({
@@ -600,7 +895,7 @@ async function quitProcess(volumePath, lock) {
 async function killAllProcesses(volumePath, force, locks) {
   if (volumePath === '/' || !(await startAction(volumePath))) return null;
   try {
-    addLog(`${force ? 'Force quitting' : 'Quitting'} ${plural(locks.length, 'process')} on '${volumePath}'...`, 'warning');
+    addLog(`${force ? 'Force quitting' : 'Quitting'} ${plural(locks.length, 'process')} on '${state.selectedVolume.name}'...`, 'warning');
     const data = await postJson('/api/kill_all', {
       volume: volumePath,
       force,
@@ -612,7 +907,7 @@ async function killAllProcesses(volumePath, force, locks) {
 
     if (data.killed_count > 0) {
       showToast(`Closed ${plural(data.killed_count, 'process')}.`, 'success');
-      addLog(`Closed ${plural(data.killed_count, 'process')}, left ${data.skipped_count} macOS service(s) alone.`, 'success');
+      addLog(`Closed ${plural(data.killed_count, 'process')}, left ${data.skipped_count} macOS service${data.skipped_count === 1 ? '' : 's'} alone.`, 'success');
     } else if (data.failed_count === 0 && !data.held_count && !data.unapproved_count) {
       showToast('There was nothing to quit.', 'info');
     }
@@ -639,19 +934,29 @@ async function killAllProcesses(volumePath, force, locks) {
 
 async function ejectVolume(volumePath) {
   if (!(await startAction(volumePath))) return false;
+  // From here on the selected disk is the one to eject; it was checked just now
+  const vol = state.selectedVolume;
+  const before = state.volumes;
   try {
-    // From here on the selected disk is the one to eject; it was checked just now
-    if (!canEject(state.selectedVolume)) {
+    if (!canEject(vol)) {
       sayNothingDone("This disk can't be ejected.");
       return false;
     }
-    addLog(`Ejecting '${volumePath}'...`, 'info');
+    addLog(`Ejecting '${vol.name}'...`, 'info');
     const data = await postJson('/api/eject', { volume: volumePath });
     // The volume can be gone from the list while the disk itself is still in use
-    const ejected = data.success !== false;
-    if (ejected) showToast(data.message, 'success');
-    addLog(data.message, ejected ? 'success' : 'warning');
-    if (state.selectedVolume?.mount_point === volumePath) selectVolume(null);
+    const ejected = data.success === true;
+    const others = data.also_ejected || [];
+    const gone = departed([vol, ...others.map(path => before.find(v => nfc(v.mount_point) === nfc(path))
+      || { name: volumeName(path), mount_point: path })], before);
+    // The log stays, so it doesn't say that the cable can be unplugged
+    addLog(ejected ? `${ejectedTitle(gone.names)}.` : data.message, ejected ? 'success' : 'warning');
+    const movedOn = state.selectedVolume && ![volumePath, ...others].includes(state.selectedVolume.mount_point);
+    if (ejected && !movedOn) showGone(gone, true);
+    else if (!movedOn) selectVolume(null);
+    if (ejected && movedOn) {
+      openNotice({ title: ejectedTitle(gone.names), message: UNPLUG_NOW, isSuccess: true, gone });
+    }
     await fetchVolumes();
     if (!ejected) {
       openNotice({
@@ -666,7 +971,7 @@ async function ejectVolume(volumePath) {
     if (err.unknown) {
       openNotice({
         title: "Don't unplug the disk yet",
-        message: `SafeEject got no answer, so it isn't known whether '${volumePath}' was ejected. Don't unplug the cable until the disk is gone from Finder and Disk Utility.`,
+        message: `SafeEject got no answer, so it isn't known whether '${vol.name}' was ejected. Don't unplug the cable until the disk is gone from Finder and Disk Utility.`,
         details: err.message,
       });
     }
@@ -691,7 +996,7 @@ function showWorkNotice(work) {
 // After a bulk quit: offers a force quit only for processes that ignored the request.
 // Apps that are still open may be asking about unsaved work, so those are never forced,
 // and neither is anything that started using the disk in the meantime.
-function showUnfinished(result, retry, forceQuit, forceText) {
+function showUnfinished(result, locks, retry, forceQuit, forceText) {
   const open = result.failed.filter(item => item.reason && item.reason !== 'timeout');
   if (open.length > 0) {
     // Several helpers of one app share a single answer
@@ -707,11 +1012,14 @@ function showUnfinished(result, retry, forceQuit, forceText) {
     return;
   }
   const pids = result.failed.map(item => item.pid);
+  const warning = databaseWarning(locks.filter(lock => pids.includes(lock.pid)));
   openModal({
     title: `${plural(result.failed_count, 'process')} didn't quit`,
-    message: `They ignored the normal quit request. ${forceText}? Unsaved work in them will be lost.`,
+    message: `They ignored the normal quit request. ${forceText}? Unsaved work in them will be lost.${warning ? KEEP_WAITING : ''}`,
+    warning,
     details: result.failed.map(item => `${item.name} (PID ${item.pid})`).join('\n'),
     confirmText: forceText.includes('eject') ? 'Force Quit & Eject' : 'Force Quit',
+    cancelText: warning ? 'Keep Waiting' : '',
     onConfirm: () => forceQuit(pids),
   });
 }
@@ -719,8 +1027,10 @@ function showUnfinished(result, retry, forceQuit, forceText) {
 async function quitAll(vol, locks) {
   const result = await killAllProcesses(vol.mount_point, false, locks);
   if (result?.failed_count > 0) {
-    showUnfinished(result, () => quitAll(vol, locks),
-      pids => killAllProcesses(vol.mount_point, true, locks.filter(lock => pids.includes(lock.pid))), 'Force quit them');
+    showUnfinished(result, locks, () => quitAll(vol, locks), async pids => {
+      const forced = await killAllProcesses(vol.mount_point, true, locks.filter(lock => pids.includes(lock.pid)));
+      if (forced?.failed_count > 0) showStuck(vol, forced.failed);
+    }, 'Force quit them');
   }
 }
 
@@ -741,9 +1051,10 @@ async function quitAndEject(vol, locks) {
   const result = await killAllProcesses(vol.mount_point, false, locks);
   if (!result) return false;
   if (result.failed_count > 0) {
-    showUnfinished(result, () => quitAndEject(vol, locks), async pids => {
+    showUnfinished(result, locks, () => quitAndEject(vol, locks), async pids => {
       const forced = await killAllProcesses(vol.mount_point, true, locks.filter(lock => pids.includes(lock.pid)));
-      if (forced && forced.failed_count === 0) await ejectOrAskAgain(vol, forced);
+      if (!forced || (forced.failed_count > 0 && showStuck(vol, forced.failed))) return;
+      await ejectOrAskAgain(vol, forced);
     }, 'Force quit them and eject');
     return false;
   }
@@ -767,10 +1078,13 @@ async function ejectFromSidebar(vol) {
 
 function renderVolumes() {
   if (state.volumes.length === 0) {
-    el.volumeList.innerHTML = '<div class="sidebar-placeholder">No disks found.</div>';
+    el.volumeList.innerHTML = `<div class="sidebar-placeholder">${state.volumesError ? "The disk list couldn't be loaded." : 'No disks found.'}</div>`;
     return;
   }
 
+  // Redrawing the list must not throw a keyboard user back to the top of the page
+  const focused = document.activeElement?.dataset?.disk;
+  const focusedButton = document.activeElement?.classList.contains('volume-eject') ? '.volume-eject' : '.volume-select';
   el.volumeList.innerHTML = '';
   const groups = [
     ['External', state.volumes.filter(v => v.is_external)],
@@ -788,39 +1102,39 @@ function renderVolumes() {
       const isSelected = state.selectedVolume?.mount_point === vol.mount_point;
       const percent = Math.max(0, Math.min(100, Number(vol.used_percent) || 0));
       row.className = `volume-row${isSelected ? ' active' : ''}`;
-      row.tabIndex = 0;
       row.title = vol.mount_point;
       row.innerHTML = `
-        <div class="volume-icon">${vol.is_external ? ICONS.drive : ICONS.internal}</div>
-        <div class="volume-info">
-          <div class="volume-name">${escapeHtml(vol.name)}</div>
-          <div class="volume-bar"><div class="volume-bar-fill${percent > 85 ? ' high' : ''}" style="width: ${percent}%"></div></div>
-          <div class="volume-sub">${formatBytes(vol.used_space)} of ${formatBytes(vol.total_size)}</div>
-        </div>
-        ${canEject(vol) ? `<button class="icon-btn small volume-eject" title="Eject ${escapeHtml(vol.name)}" aria-label="Eject ${escapeHtml(vol.name)}">${ICONS.eject}</button>` : ''}
+        <button class="volume-select" data-disk="${escapeHtml(vol.mount_point)}" aria-current="${isSelected}">
+          <span class="volume-icon">${vol.is_external ? ICONS.drive : ICONS.internal}</span>
+          <span class="volume-info">
+            <span class="volume-name">${escapeHtml(vol.name)}</span>
+            <span class="volume-bar"><span class="volume-bar-fill${percent > 85 ? ' high' : ''}" style="width: ${percent}%"></span></span>
+            <span class="volume-sub">${formatBytes(vol.used_space)} of ${formatBytes(vol.total_size)}</span>
+          </span>
+        </button>
+        ${canEject(vol) ? `<button class="icon-btn small volume-eject" data-disk="${escapeHtml(vol.mount_point)}" title="Eject ${escapeHtml(vol.name)}" aria-label="Eject ${escapeHtml(vol.name)}">${ICONS.eject}</button>` : ''}
       `;
 
-      row.addEventListener('click', () => selectVolume(vol));
-      row.addEventListener('keydown', event => {
-        if (event.key === 'Enter' || event.key === ' ') selectVolume(vol);
-      });
-      row.querySelector('.volume-eject')?.addEventListener('click', event => {
-        event.stopPropagation();
-        ejectFromSidebar(vol);
-      });
+      row.querySelector('.volume-select').addEventListener('click', () => selectVolume(vol));
+      row.querySelector('.volume-eject')?.addEventListener('click', () => ejectFromSidebar(vol));
       el.volumeList.appendChild(row);
+      if (focused === vol.mount_point) row.querySelector(focusedButton)?.focus();
     });
   });
 }
 
 function selectVolume(vol) {
   const changed = state.selectedVolume?.mount_point !== vol?.mount_point;
+  if (vol) state.gone = null;
   if (changed || !vol) {
+    state.unchangedScans = 0;
     state.locksRequestId++;
     state.locksController?.abort();
     state.locksController = null;
     state.isLocksLoading = false;
     state.locks = [];
+    state.notes = [];
+    state.alsoEjects = [];
     state.lockStatus = vol ? 'loading' : 'idle';
     state.lockError = '';
     state.warnings = [];
@@ -845,12 +1159,13 @@ function selectVolume(vol) {
 
 function renderDiskHeader() {
   const vol = state.selectedVolume;
+  const { gone } = state;
   el.toolbarTitle.textContent = vol?.name || '';
-  el.currentVolumeName.textContent = vol?.name || 'No disk selected';
+  el.currentVolumeName.textContent = vol?.name || gone?.name || 'No disk selected';
   el.diskIcon.innerHTML = vol && !vol.is_external ? ICONS.internal : ICONS.drive;
   el.diskMeta.textContent = vol
     ? [vol.is_external ? vol.bus_protocol : 'Internal', vol.fs_type, vol.mount_point].filter(Boolean).join(' · ')
-    : 'Pick a disk on the left.';
+    : gone ? (gone.ejected ? 'Ejected' : 'Not connected') : 'Pick a disk from the list.';
   el.diskUsage.classList.toggle('hidden', !vol);
   if (vol) {
     const percent = Math.max(0, Math.min(100, Number(vol.used_percent) || 0));
@@ -888,46 +1203,148 @@ function updateLockStats() {
   const blocking = blockingLocks().length;
   const closable = closableLocks().length;
   const working = blockingLocks().some(isWork);
+  const self = blockingLocks().some(runsThisTool);
   const ejectable = canEject(vol);
   el.btnKillAll.disabled = !canAct() || closable === 0 || vol?.mount_point === '/';
   el.btnSafeEject.disabled = !canAct() || !ejectable;
   el.btnKillAll.classList.toggle('hidden', !ejectable || state.lockStatus !== 'ready' || closable === 0);
   el.btnSafeEject.classList.toggle('hidden', !ejectable || state.lockStatus === 'error');
-  el.btnSafeEject.innerHTML = `${ICONS.eject}<span>${blocking > 0 && !working ? 'Quit & Eject' : 'Eject'}</span>`;
+  el.btnSafeEject.innerHTML = `${ICONS.eject}<span>${blocking > 0 && !working && !self ? 'Quit & Eject' : 'Eject'}</span>`;
 
   let tone;
   let icon;
   let title;
   let message;
-  if (!vol) {
+  let button = '';
+  if (state.gone?.ejected && !vol) {
+    [tone, icon, title, message, button] = state.offline || state.listFailed ? ['neutral', ICONS.drive, ejectedTitle(state.gone.names), CANT_TELL, 'Try Again']
+      : state.gone.mayBeBack ? ['neutral', ICONS.drive, ejectedTitle(state.gone.names), MAY_BE_BACK, 'Done']
+      : ['ready', ICONS.check, ejectedTitle(state.gone.names), UNPLUG_NOW, 'Done'];
+  } else if (state.offline) {
+    [tone, icon, title, message, button] = ['error', ICONS.alert, "SafeEject isn't running",
+      'Start it again in Terminal. This page needs it to see your disks.', 'Try Again'];
+  } else if (!vol && state.volumesError) {
+    [tone, icon, title, message, button] = ['error', ICONS.alert, "The disk list couldn't be loaded", state.volumesError, 'Try Again'];
+  } else if (!vol && state.gone) {
+    [tone, icon, title, message, button] = ['neutral', ICONS.drive, `'${state.gone.name}' is no longer connected`,
+      'It was ejected, unmounted or unplugged outside SafeEject.', 'Done'];
+  } else if (!vol) {
     [tone, icon, title, message] = ['neutral', ICONS.drive, 'No disk selected', "Pick a disk to see what's keeping it busy."];
   } else if (state.lockStatus === 'error') {
     [tone, icon, title, message] = ['error', ICONS.alert, "The scan couldn't finish", state.lockError];
   } else if (state.lockStatus !== 'ready') {
     [tone, icon, title, message] = ['loading', '<div class="spinner"></div>', `Scanning ${vol.name}…`, 'Looking for apps and processes that use this disk.'];
   } else if (!ejectable) {
-    [tone, icon, title, message] = ['neutral', ICONS.internal, 'This is your system disk',
+    const isSystemDisk = vol.is_system_root || vol.mount_point === '/';
+    [tone, icon, title, message] = ['neutral', ICONS.internal, isSystemDisk ? 'This is your system disk' : 'This is an internal disk',
       `It can't be ejected. ${plural(state.locks.length, 'process')} found using it.`];
   } else if (blocking > 0) {
     [tone, icon, title, message] = ['busy', ICONS.lock,
       `${plural(blocking, 'process')} ${blocking === 1 ? 'is' : 'are'} keeping this disk busy`,
       working ? 'Unfinished work is still running from this disk. Finish that before you eject.'
+        : self ? 'SafeEject was started from a program that uses this disk. The list says how to free it.'
         : 'Quit them all at once, or use the tip under each one.'];
     if (state.warnings.length > 0) message += ` ${state.warnings.join(' ')}`;
   } else if (state.warnings.length > 0) {
     [tone, icon, title, message] = ['busy', ICONS.alert, 'Nothing found, but not everything could be checked', state.warnings.join(' ')];
   } else {
     [tone, icon, title, message] = ['ready', ICONS.check, 'Ready to eject',
-      state.locks.length ? 'Only macOS services are left, and they let go by themselves.' : 'Nothing is using this disk.'];
+      state.locks.length === 0 ? 'SafeEject found nothing that is using this disk.'
+        : `Only macOS services are left. ${state.locks.find(lock => lock.advice)?.advice || 'They let go by themselves.'}`];
   }
+  const notes = vol && ejectable && state.lockStatus === 'ready' ? [alsoEjectsText(), ...state.notes].filter(Boolean) : [];
+  setText(el.scanNotes, notes.join('\n'));
+  el.scanNotes.classList.toggle('hidden', notes.length === 0);
   el.statusCard.className = `status-card tone-${tone}`;
   el.statusIcon.innerHTML = icon;
-  el.statusTitle.textContent = title;
-  el.statusMessage.textContent = message;
+  setText(el.statusTitle, title);
+  setText(el.statusMessage, message);
+  setText(el.btnStatus, button);
+  el.btnStatus.classList.toggle('hidden', !button);
 }
+
+// "Done" on a disk that is gone, "Try Again" when SafeEject doesn't answer
+el.btnStatus.addEventListener('click', async () => {
+  if (state.gone && !state.selectedVolume && el.btnStatus.textContent === 'Done') {
+    state.gone = null;
+    selectVolume(defaultVolume());
+    return;
+  }
+  el.btnStatus.disabled = true;
+  await fetchVolumes();
+  el.btnStatus.disabled = false;
+});
 
 function listEmpty(icon, title, message) {
   return `<div class="list-empty"><div class="empty-icon">${icon}</div><h3>${escapeHtml(title)}</h3><p>${escapeHtml(message)}</p></div>`;
+}
+
+// The .app bundle a process runs from, or '' when it isn't part of an app
+function bundleOf(lock) {
+  return /^.*?\/[^/]+\.app(?=\/)/.exec(lock.executable || '')?.[0] || '';
+}
+
+// Puts the helpers of one app together, with the app itself when it is in the list too:
+// quitting any of them means quitting that app. Returns lists of processes, in order.
+function groupLocks(locks) {
+  const canJoin = lock => !lock.is_system && !isWork(lock) && lock.can_quit !== false && bundleOf(lock);
+  const helped = new Set(locks.filter(lock => canJoin(lock) && lock.quits_app).map(bundleOf));
+  const mains = {};
+  const isMain = lock => /^\/Contents\/MacOS\/[^/]+$/.test(lock.executable.slice(bundleOf(lock).length));
+  locks.filter(lock => canJoin(lock) && !lock.quits_app && isMain(lock))
+    .forEach(lock => (mains[bundleOf(lock)] ||= []).push(lock));
+  const groups = new Map();
+  locks.forEach(lock => {
+    const bundle = canJoin(lock) && bundleOf(lock);
+    // With two copies of an app open, it isn't clear whose helpers these are
+    const joins = helped.has(bundle) && (mains[bundle] || []).length <= 1
+      && (lock.quits_app || mains[bundle]?.[0] === lock);
+    const key = joins ? bundle : lock;
+    groups.set(key, [...(groups.get(key) || []), lock]);
+  });
+  return [...groups.values()];
+}
+
+// What a row stands for: a single process, or an app with its helpers
+function rowFor(members) {
+  const [first] = members;
+  if (members.length === 1) return { ...first, key: first.pid, target: first };
+  const target = members.find(lock => !lock.quits_app) || first;
+  const app = members.find(lock => lock.quits_app).quits_app;
+  return {
+    ...target, target, name: app, quits_app: app, key: bundleOf(first),
+    kinds: members.flatMap(lock => lock.kinds || []),
+    runs_work: members.find(lock => lock.runs_work)?.runs_work,
+    advice: (members.find(lock => lock.runs_work) || target).advice,
+    volumes: members.flatMap(lock => lock.volumes || []),
+  };
+}
+
+// The files of one process and what can be done with just that process
+function memberMarkup(lock, isGroup, volumePath) {
+  const filesHtml = lock.files.map((f, index) => `
+    <div class="file-row">
+      <span class="file-kind kind-${escapeHtml(f.kind)}">${escapeHtml(KIND_SHORT[f.kind] || f.kind)}</span>
+      <span class="file-path" title="${escapeHtml(f.path)}">${pathHtml(f.path, volumePath)}</span>
+      <button class="icon-btn small btn-reveal" data-index="${index}" title="Show in Finder" aria-label="Show in Finder">${ICONS.folder}</button>
+    </div>`).join('');
+  const extraCount = lock.file_count - lock.files.length;
+  const extraText = extraCount > 0 ? `<div class="file-more">…and ${extraCount} more</div>` : '';
+  return `
+    <div class="proc-member">
+      ${isGroup ? `<h3 class="member-title">${escapeHtml(lock.name)} · PID ${lock.pid}</h3>` : ''}
+      <div class="file-list">
+        ${filesHtml}
+        ${extraText}
+      </div>
+      <div class="detail-actions">
+        ${lock.pid ? `<button class="link-btn process-pid">${ICONS.copy}Copy PID</button>` : ''}
+        ${lock.can_quit === false || runsThisTool(lock) ? '' : lock.is_system
+          // macOS services let go by themselves, so quitting them stays out of the way
+          ? `<button class="link-btn danger btn-action-terminate" ${canAct() ? '' : 'disabled'}>${ICONS.stop}Quit Anyway…</button>`
+          : `<button class="link-btn danger btn-action-force" ${canAct() ? '' : 'disabled'}>${ICONS.stop}Force Quit…</button>`}
+      </div>
+    </div>`;
 }
 
 function renderLocks() {
@@ -942,7 +1359,7 @@ function renderLocks() {
   }
   const volumePath = state.selectedVolume.mount_point;
   const query = state.searchQuery.toLowerCase().trim();
-  const filtered = state.locks.filter(lock => {
+  const matches = lock => {
     if (state.activeCategory !== 'all' && (isWork(lock) ? 'work' : lock.category_id) !== state.activeCategory) {
       return false;
     }
@@ -954,10 +1371,16 @@ function renderLocks() {
       return matchName || matchPid || matchUser || matchFile;
     }
     return true;
-  });
+  };
+  const groups = groupLocks(state.locks);
+  const filtered = groups.filter(members => members.some(matches));
 
   if (state.locks.length === 0) {
-    el.locksContainer.innerHTML = listEmpty(ICONS.check, 'Nothing is using this disk', 'No process had files open on it in the last scan.');
+    const path = volumePath.replace(/'/g, "'\\''");
+    el.locksContainer.innerHTML = listEmpty(state.warnings.length ? ICONS.alert : ICONS.check, 'No programs found',
+      canEject(state.selectedVolume)
+        ? `Programs of macOS and of other users may not show up here. To include them, run this in Terminal: sudo safe-eject --scan '${path}'`
+        : 'The last scan found no process with files open on it.');
     return;
   }
   if (filtered.length === 0) {
@@ -967,32 +1390,31 @@ function renderLocks() {
 
   // Open the first row once per disk, so the reason and tip are visible right away
   if (!state.autoExpanded) {
-    const first = state.locks.find(lock => !lock.is_system) || state.locks[0];
-    state.expanded.add(first.pid);
+    const first = groups.find(([lock]) => !lock.is_system) || groups[0];
+    state.expanded.add(rowFor(first).key);
     state.autoExpanded = true;
   }
 
   el.locksContainer.innerHTML = '';
-  filtered.forEach(lock => {
+  filtered.forEach(members => {
     const card = document.createElement('div');
-    const expanded = state.expanded.has(lock.pid);
+    const isGroup = members.length > 1;
+    const lock = rowFor(members);
+    const expanded = state.expanded.has(lock.key);
     card.className = `proc${expanded ? ' expanded' : ''}`;
 
     const hint = lockHint(lock);
     const origin = originText(lock);
     const category = CATEGORY_ICONS[lock.category_id] ? lock.category_id : 'app';
-    const canQuit = lock.can_quit !== false;
-    const needsConfirm = isWork(lock) || lock.runs_work;
+    const canQuit = lock.can_quit !== false && !runsThisTool(lock);
+    const closesPage = browserWarning([lock]);
+    const needsConfirm = isWork(lock) || lock.runs_work || closesPage;
     const quitLabel = `Quit${lock.quits_app ? ` ${lock.quits_app}` : ''}${needsConfirm ? '…' : ''}`;
-    const sub = [origin, lock.category_label, lock.pid ? `PID ${lock.pid}` : '', lock.user].filter(Boolean).join(' · ');
-    const filesHtml = lock.files.map((f, index) => `
-      <div class="file-row">
-        <span class="file-kind kind-${escapeHtml(f.kind)}">${escapeHtml(KIND_SHORT[f.kind] || f.kind)}</span>
-        <span class="file-path" title="${escapeHtml(f.path)}">${pathHtml(f.path, volumePath)}</span>
-        <button class="icon-btn small btn-reveal" data-index="${index}" title="Show in Finder" aria-label="Show in Finder">${ICONS.folder}</button>
-      </div>`).join('');
-    const extraCount = lock.file_count - lock.files.length;
-    const extraText = extraCount > 0 ? `<div class="file-more">…and ${extraCount} more</div>` : '';
+    const other = otherVolume(lock);
+    const sub = (isGroup ? [plural(members.length, 'process'), lock.category_label, lock.user]
+      : [origin, lock.category_label, lock.pid ? `PID ${lock.pid}` : '', lock.user])
+      .concat(other ? `uses '${other}' on the same disk` : '').filter(Boolean).join(' · ');
+    const memberHtml = members.map(member => memberMarkup(member, isGroup, volumePath)).join('');
 
     card.innerHTML = `
       <div class="proc-row">
@@ -1011,26 +1433,16 @@ function renderLocks() {
       </div>
       <div class="proc-detail">
         <p class="proc-hint">${hint.html}</p>
-        <div class="file-list">
-          ${filesHtml}
-          ${extraText}
-        </div>
-        <div class="detail-actions">
-          ${lock.pid ? `<button class="link-btn process-pid">${ICONS.copy}Copy PID</button>` : ''}
-          ${!canQuit ? '' : lock.is_system
-            // macOS services let go by themselves, so quitting them stays out of the way
-            ? `<button class="link-btn danger btn-action-terminate" ${canAct() ? '' : 'disabled'}>${ICONS.stop}Quit Anyway…</button>`
-            : `<button class="link-btn danger btn-action-force" ${canAct() ? '' : 'disabled'}>${ICONS.stop}Force Quit…</button>`}
-        </div>
+        ${memberHtml}
       </div>
     `;
 
     const row = card.querySelector('.proc-row');
     const disclosure = card.querySelector('.proc-disclosure');
     const toggle = () => {
-      const open = !state.expanded.has(lock.pid);
-      if (open) state.expanded.add(lock.pid);
-      else state.expanded.delete(lock.pid);
+      const open = !state.expanded.has(lock.key);
+      if (open) state.expanded.add(lock.key);
+      else state.expanded.delete(lock.key);
       card.classList.toggle('expanded', open);
       disclosure.setAttribute?.('aria-expanded', String(open));
     };
@@ -1039,30 +1451,22 @@ function renderLocks() {
       toggle();
     });
 
-    card.querySelector('.file-list').addEventListener('click', event => {
-      const button = event.target.closest?.('.btn-reveal');
-      const file = button && lock.files[Number(button.dataset.index)];
-      if (file) revealFile(file.path);
-    });
-
-    card.querySelector('.process-pid')?.addEventListener('click', async () => {
-      try {
-        await globalThis.navigator.clipboard.writeText(String(lock.pid));
-        showToast(`Copied PID ${lock.pid}.`, 'info');
-      } catch {
-        showToast("Couldn't copy to the clipboard.", 'error');
-      }
-    });
-
     card.querySelector('.btn-action-terminate')?.addEventListener('click', () => {
       if (!canAct(volumePath)) return sayNothingDone(blockedReason(volumePath));
       if (lock.is_system) {
         openModal({
           title: 'Quit a macOS service?',
-          message: `'${lock.name}' is part of macOS. It lets go of the disk by itself when you eject, and quitting it can cause brief glitches.`,
+          message: `'${lock.name}' is part of macOS, and quitting it can cause brief glitches. ${lock.advice || 'It lets go of the disk by itself when you eject.'}`,
           details: `PID ${lock.pid}`,
           confirmText: 'Quit Anyway',
-          onConfirm: () => killProcess(volumePath, lock, false),
+          onConfirm: () => killProcess(volumePath, lock.target, false),
+        });
+      } else if (closesPage) {
+        openModal({
+          title: `Quit ${lock.quits_app || lock.name}?`,
+          message: closesPage,
+          confirmText: 'Quit',
+          onConfirm: () => quitProcess(volumePath, lock.target),
         });
       } else if (needsConfirm) {
         openModal({
@@ -1071,21 +1475,41 @@ function renderLocks() {
             : `${lock.advice} Stopping it now can leave incomplete files behind.`,
           details: `PID ${lock.pid}`,
           confirmText: 'Quit Anyway',
-          onConfirm: () => quitProcess(volumePath, lock),
+          onConfirm: () => quitProcess(volumePath, lock.target),
         });
       } else {
-        quitProcess(volumePath, lock);
+        quitProcess(volumePath, lock.target);
       }
     });
 
-    card.querySelector('.btn-action-force')?.addEventListener('click', () => {
-      if (!canAct(volumePath)) return sayNothingDone(blockedReason(volumePath));
-      openModal({
-        title: `Force quit ${lock.name}?`,
-        message: `It will be stopped immediately (kill -9). ${isWork(lock) ? HINTS[lock.category_id] : 'Unsaved work in it will be lost.'}`,
-        details: `PID ${lock.pid}`,
-        confirmText: 'Force Quit',
-        onConfirm: () => killProcess(volumePath, lock, true),
+    const parts = isGroup ? card.querySelectorAll('.proc-member') : [card];
+    members.forEach((member, index) => {
+      const part = parts[index];
+      part.querySelector('.file-list').addEventListener('click', event => {
+        const button = event.target.closest?.('.btn-reveal');
+        const file = button && member.files[Number(button.dataset.index)];
+        if (file) revealFile(file.path);
+      });
+
+      part.querySelector('.process-pid')?.addEventListener('click', async () => {
+        try {
+          await globalThis.navigator.clipboard.writeText(String(member.pid));
+          showToast(`Copied PID ${member.pid}.`, 'info');
+        } catch {
+          showToast("Couldn't copy to the clipboard.", 'error');
+        }
+      });
+
+      part.querySelector('.btn-action-force')?.addEventListener('click', () => {
+        if (!canAct(volumePath)) return sayNothingDone(blockedReason(volumePath));
+        openModal({
+          title: `Force quit ${member.name}?`,
+          message: `It will be stopped immediately. ${isWork(member) ? HINTS[member.category_id] : 'Unsaved work in it will be lost.'}`,
+          warning: databaseWarning([member]),
+          details: `PID ${member.pid}`,
+          confirmText: 'Force Quit',
+          onConfirm: () => forceQuitProcess(volumePath, member),
+        });
       });
     });
 
@@ -1105,10 +1529,30 @@ function offerEject(vol) {
 
   if (work.length > 0) return showWorkNotice(work);
 
-  if (blocking.length === 0) return ejectVolume(vol.mount_point);
+  const own = blocking.filter(runsThisTool);
+  if (own.length > 0) {
+    return openNotice({
+      title: "The disk can't be ejected yet",
+      message: 'SafeEject itself would stop if it closed this, so nothing was closed.',
+      details: own.map(lock => lock.advice).join('\n'),
+    });
+  }
+
+  if (blocking.length === 0) {
+    if (state.alsoEjects.length === 0) return ejectVolume(vol.mount_point);
+    return openModal({
+      title: `Eject ${plural(state.alsoEjects.length + 1, 'volume', 's')}?`,
+      message: alsoEjectsText(),
+      details: [vol.name, ...state.alsoEjects.map(volumeName)].join('\n'),
+      confirmText: 'Eject All',
+      isDanger: false,
+      onConfirm: () => ejectVolume(vol.mount_point),
+    });
+  }
   openModal({
     title: `Quit ${plural(blocking.length, 'process')} and eject?`,
-    message: `These are still using '${vol.name}'. SafeEject will ask them to quit, then eject the disk. Apps can still ask you to save your work.`,
+    message: `These are still using '${vol.name}'. SafeEject will ask them to quit, then eject the disk. Apps can still ask you to save your work. ${alsoEjectsText()}`.trim(),
+    warning: browserWarning(blocking),
     details: blocking.map(describeLock).join('\n'),
     confirmText: 'Quit & Eject',
     isDanger: false,
@@ -1127,8 +1571,10 @@ el.btnKillAll.addEventListener('click', () => {
   const closable = closableLocks();
   if (!vol || vol.mount_point === '/' || closable.length === 0) return;
   if (!canAct()) return sayNothingDone(blockedReason(vol.mount_point));
-  const leftAlone = closable.length < blockingLocks().length
-    ? 'Unfinished work and macOS services are left alone.' : 'macOS services are left alone.';
+  const spared = blockingLocks().filter(lock => !closable.includes(lock));
+  const leftAlone = [spared.some(lock => !runsThisTool(lock)) && 'unfinished work',
+    spared.some(runsThisTool) && 'the program SafeEject runs in', 'macOS services'].filter(Boolean).join(', ')
+    .replace(/, ([^,]*)$/, ' and $1').replace(/^[ut]/, letter => letter.toUpperCase()) + ' are left alone.';
   // macOS doesn't always tell which program a virtual machine belongs to
   const vmNote = blockingLocks().some(lock => lock.category_id === 'vm')
     ? ' If one of these runs the virtual machine, shut that down first.' : '';
@@ -1136,6 +1582,7 @@ el.btnKillAll.addEventListener('click', () => {
   openModal({
     title: `Quit ${plural(closable.length, 'process')}?`,
     message: `These will be asked to quit so '${vol.name}' is free. ${leftAlone}${vmNote}`,
+    warning: browserWarning(closable),
     details: closable.map(describeLock).join('\n'),
     confirmText: 'Quit All',
     onConfirm: () => quitAll(vol, closable),
@@ -1157,6 +1604,8 @@ el.btnSpotlight.addEventListener('click', () => {
   });
 });
 
+document.getElementById('btn-quit').addEventListener('click', quitSafeEject);
+
 el.btnRefreshVolumes.addEventListener('click', async () => {
   if (await fetchVolumes()) showToast('Disks reloaded.', 'info');
 });
@@ -1172,8 +1621,10 @@ el.filterSearch.addEventListener('input', (e) => {
 
 el.categoryFilters.forEach(btn => {
   btn.addEventListener('click', () => {
-    el.categoryFilters.forEach(b => b.classList.remove('active'));
-    btn.classList.add('active');
+    el.categoryFilters.forEach(b => {
+      b.classList.toggle('active', b === btn);
+      b.setAttribute('aria-pressed', String(b === btn));
+    });
     state.activeCategory = btn.dataset.cat;
     renderLocks();
   });
@@ -1184,31 +1635,36 @@ function renderLiveStatus() {
   const paused = !state.autoRefresh;
   el.statusText.textContent = paused ? 'Paused' : 'Live';
   el.btnAutoRefresh.classList.toggle('paused', paused);
-  el.btnAutoRefresh.title = paused ? 'Resume rescanning every 3 seconds' : 'Rescanning every 3 seconds. Click to pause.';
+  el.btnAutoRefresh.title = paused ? 'Resume rescanning' : 'Rescanning every few seconds. Click to pause.';
 }
 
 el.btnAutoRefresh.addEventListener('click', () => {
   state.autoRefresh = !state.autoRefresh;
   renderLiveStatus();
-  if (state.autoRefresh) {
-    startAutoRefresh();
-    showToast('Live mode on: rescanning every 3 seconds.', 'info');
-  } else {
-    stopAutoRefresh();
-    showToast('Live mode paused.', 'info');
-  }
+  if (state.autoRefresh) startAutoRefresh();
+  showToast(state.autoRefresh ? 'Live mode on.' : 'Live mode paused.', 'info');
 });
 
 function startAutoRefresh() {
   stopAutoRefresh();
   // Don't run lsof every few seconds for a tab nobody is looking at
   if (state.actionInProgress || document.hidden) return;
-  state.refreshTimer = setInterval(() => {
-    // An open dialog lists what it is about to act on, so that list has to hold still
-    if (state.selectedVolume && !modalAction) {
-      fetchLocks(true);
-    }
-  }, state.refreshIntervalMs);
+  state.unchangedScans = 0;
+  state.refreshTimer = setInterval(refreshTick, state.refreshIntervalMs);
+}
+
+// Every 4th tick looks for connected and removed disks. The selected disk is scanned on
+// every tick, but only on those once nothing has changed for a while. A disk that can't
+// be ejected is only scanned when it is selected or by hand.
+function refreshTick() {
+  // Even when paused or behind a dialog: this one is about pulling a cable
+  if (unplugPromise()) return fetchVolumes(true);
+  // An open dialog lists what it is about to act on, so that list has to hold still
+  if (!state.autoRefresh || modalAction) return;
+  state.refreshTicks++;
+  const isSlowTick = state.refreshTicks % 4 === 0;
+  if (isSlowTick) fetchVolumes(true);
+  if (canEject(state.selectedVolume) && !state.offline && (isSlowTick || state.unchangedScans < 5)) fetchLocks(true);
 }
 
 function stopAutoRefresh() {
@@ -1221,18 +1677,20 @@ function stopAutoRefresh() {
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
     stopAutoRefresh();
-  } else if (state.autoRefresh && !state.actionInProgress) {
+  } else if (!state.actionInProgress) {
     startAutoRefresh();
-    if (!modalAction) fetchLocks(true);
+    if (unplugPromise()) {
+      fetchVolumes(true);
+    } else if (state.autoRefresh && !modalAction) {
+      fetchVolumes(true);
+      if (canEject(state.selectedVolume)) fetchLocks(true);
+    }
   }
 });
 
-document.addEventListener('keydown', event => {
-  if (event.key === 'Escape' && modalAction) closeModal();
-});
-
 el.logToggle.addEventListener('click', () => {
-  el.logContent.classList.toggle('open');
+  const open = el.logContent.classList.toggle('open');
+  el.logToggle.setAttribute('aria-expanded', String(open));
   el.drawerArrow.classList.toggle('open');
 });
 
@@ -1243,6 +1701,10 @@ el.modalConfirm.addEventListener('click', () => {
 });
 el.modalCancel.addEventListener('click', closeModal);
 el.modalClose.addEventListener('click', closeModal);
+// The browser closes the dialog itself when Escape is pressed
+el.modal.addEventListener('close', () => {
+  if (!el.modal.open) modalAction = modalGone = null;
+});
 el.modal.addEventListener('click', event => {
   if (event.target === el.modal) closeModal();
 });

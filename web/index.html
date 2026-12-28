@@ -6,9 +6,20 @@
   <meta name="color-scheme" content="light dark">
   <title>SafeEject</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230a84ff'/%3E%3Cpath d='M16 8 8.5 17.5h15L16 8Z' fill='white' stroke='white' stroke-linejoin='round'/%3E%3Crect x='8.5' y='20.5' width='15' height='3' rx='1.5' fill='white'/%3E%3C/svg%3E">
+  <script>
+    // Sets the theme before anything is drawn. app.js does the same later on.
+    (() => {
+      let theme = null;
+      try { theme = localStorage.getItem('safeeject_theme_choice'); } catch {}
+      if (theme !== 'light' && theme !== 'dark') {
+        theme = matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+      }
+      document.documentElement.className = `${theme}-theme`;
+    })();
+  </script>
   <link rel="stylesheet" href="style.css">
 </head>
-<body class="dark-theme">
+<body>
   <div class="window">
 
     <!-- Disks -->
@@ -31,7 +42,10 @@
         </div>
       </div>
 
-      <div class="sidebar-footer">Pick a disk to see what's keeping it busy.</div>
+      <div class="sidebar-footer">
+        Pick a disk to see what's keeping it busy.
+        <button id="btn-quit" class="link-btn" title="Closing the tab doesn't stop SafeEject">Quit SafeEject</button>
+      </div>
     </aside>
 
     <!-- Selected disk -->
@@ -39,7 +53,7 @@
       <header class="toolbar">
         <div id="toolbar-title" class="toolbar-title"></div>
         <div class="toolbar-actions">
-          <button id="btn-auto-refresh" class="live-toggle" title="Rescan the selected disk every 3 seconds">
+          <button id="btn-auto-refresh" class="live-toggle" title="Rescanning every few seconds. Click to pause.">
             <span id="live-dot" class="live-dot"></span>
             <span id="status-text">Live</span>
           </button>
@@ -67,15 +81,17 @@
           <section id="status-card" class="status-card tone-neutral">
             <div class="status-main">
               <div id="status-icon" class="status-icon"></div>
-              <div class="status-text">
+              <div class="status-text" role="status">
                 <h2 id="status-title">No disk selected</h2>
                 <p id="status-message">Pick a disk to see what's keeping it busy.</p>
               </div>
               <div class="status-actions">
+                <button id="btn-status" class="btn btn-secondary hidden"></button>
                 <button id="btn-kill-all" class="btn btn-secondary hidden" disabled>Quit All</button>
                 <button id="btn-safe-eject" class="btn btn-primary hidden" disabled>Eject</button>
               </div>
             </div>
+            <p id="scan-notes" class="scan-notes hidden"></p>
             <div id="spotlight-row" class="status-footer hidden">
               <span class="footer-icon" data-icon="search"></span>
               <span id="spotlight-text"></span>
@@ -88,14 +104,14 @@
               <span class="search-icon" data-icon="search"></span>
               <input type="search" id="filter-search" placeholder="Search name, PID or path" autocomplete="off" spellcheck="false">
             </div>
-            <div class="segmented" role="tablist" aria-label="Filter by type">
-              <button class="filter-pill active" data-cat="all">All <span id="count-all" class="seg-count">0</span></button>
-              <button class="filter-pill" data-cat="work" title="Copies, backups, virtual machines and attached disk images">In Progress <span id="count-work" class="seg-count">0</span></button>
-              <button class="filter-pill" data-cat="ai">AI Agents <span id="count-ai" class="seg-count">0</span></button>
-              <button class="filter-pill" data-cat="dev">Dev Tools <span id="count-dev" class="seg-count">0</span></button>
-              <button class="filter-pill" data-cat="terminal">Terminals <span id="count-terminal" class="seg-count">0</span></button>
-              <button class="filter-pill" data-cat="app">Apps <span id="count-app" class="seg-count">0</span></button>
-              <button class="filter-pill" data-cat="system">macOS <span id="count-system" class="seg-count">0</span></button>
+            <div class="segmented" role="group" aria-label="Filter by type">
+              <button class="filter-pill active" aria-pressed="true" data-cat="all">All <span id="count-all" class="seg-count">0</span></button>
+              <button class="filter-pill" aria-pressed="false" data-cat="work" title="Copies, backups, virtual machines and attached disk images">In Progress <span id="count-work" class="seg-count">0</span></button>
+              <button class="filter-pill" aria-pressed="false" data-cat="ai">AI Agents <span id="count-ai" class="seg-count">0</span></button>
+              <button class="filter-pill" aria-pressed="false" data-cat="dev">Dev Tools <span id="count-dev" class="seg-count">0</span></button>
+              <button class="filter-pill" aria-pressed="false" data-cat="terminal">Terminals <span id="count-terminal" class="seg-count">0</span></button>
+              <button class="filter-pill" aria-pressed="false" data-cat="app">Apps <span id="count-app" class="seg-count">0</span></button>
+              <button class="filter-pill" aria-pressed="false" data-cat="system">macOS <span id="count-system" class="seg-count">0</span></button>
             </div>
           </section>
 
@@ -104,8 +120,8 @@
       </div>
 
       <footer class="statusbar">
-        <button id="log-toggle" class="statusbar-button" title="Show activity">
-          <span class="status-dot"></span>
+        <button id="log-toggle" class="statusbar-button" title="Show activity" aria-expanded="false" aria-controls="log-content">
+          <span id="last-action-dot" class="status-dot"></span>
           <span id="last-action-text">Ready</span>
           <span class="drawer-arrow" data-icon="chevronUp"></span>
         </button>
@@ -117,19 +133,20 @@
   </div>
 
   <!-- Alert -->
-  <div id="confirm-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+  <dialog id="confirm-modal" class="modal-overlay" aria-labelledby="modal-title" aria-describedby="modal-message modal-warning">
     <div class="modal-card">
       <button id="modal-close" class="icon-btn small modal-close" aria-label="Close" data-icon="close"></button>
       <div class="modal-icon" data-icon="eject"></div>
       <h3 id="modal-title">Are you sure?</h3>
       <p id="modal-message"></p>
+      <p id="modal-warning" class="modal-warning hidden"></p>
       <div id="modal-details" class="modal-details"></div>
       <div class="modal-buttons">
         <button id="modal-cancel" class="btn btn-secondary">Cancel</button>
         <button id="modal-confirm" class="btn btn-danger">Confirm</button>
       </div>
     </div>
-  </div>
+  </dialog>
 
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 

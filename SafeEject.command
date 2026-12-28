@@ -30,11 +30,7 @@ if [ -z "$PYTHON" ]; then
 fi
 
 if [ -n "$PYTHON" ]; then
-    # If SafeEject is already running, just open it instead of starting a second server.
-    if /usr/bin/curl --silent --fail --max-time 2 http://127.0.0.1:5005/api/status >/dev/null 2>&1; then
-        /usr/bin/open http://127.0.0.1:5005
-        exit 0
-    fi
+    # If SafeEject is already running, this opens its page instead of starting a second server.
     exec "$PYTHON" "$DIR/safe_eject.py" --port 5005
 else
     echo "Error: Python 3.9 or newer wasn't found."

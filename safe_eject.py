@@ -7,6 +7,8 @@ as a small dashboard served on 127.0.0.1.
 """
 
 import argparse
+import fcntl
+import http.client
 import json
 import os
 import plistlib
@@ -16,8 +18,9 @@ import secrets
 import signal
 import subprocess
 import sys
+import threading
 import time
-import webbrowser
+import unicodedata
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from pathlib import Path
 from typing import Callable, NamedTuple, Optional, Union
@@ -32,11 +35,15 @@ SCAN_TIMEOUT = 10
 PROCESS_EXIT_TIMEOUT = 3
 # Apps get longer: they may have to save and close many windows first
 APP_QUIT_TIMEOUT = 10
+# A slow disk can need a while to write what is still in memory
+EJECT_TIMEOUT = 90
 ADMIN_PROMPT_TIMEOUT = 120
 MAX_REQUEST_BYTES = 64 * 1024
 MAX_FILES_PER_PROCESS = 50
 # The API can terminate processes, so the server only ever binds to loopback.
 LOCAL_HOST = "127.0.0.1"
+# Commands are looked up in the folders of macOS only, never in the user's own PATH
+SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 
 
 class LockScanError(RuntimeError):
@@ -44,18 +51,24 @@ class LockScanError(RuntimeError):
 
 
 class LockList(list):
-    """The locks a scan found, plus what the scan couldn't check."""
+    """
+    The locks a scan found, plus what the scan couldn't check. Notes are about other
+    disks, and also_ejects lists the volumes that go together with the scanned one.
+    """
 
-    def __init__(self, locks=(), warnings=()):
+    def __init__(self, locks=(), warnings=(), notes=(), also_ejects=()):
         super().__init__(locks)
         self.warnings = list(warnings)
+        self.notes = list(notes)
+        self.also_ejects = list(also_ejects)
 
 
 class QuitResult(NamedTuple):
     """
     How a quit request ended. The reason tells failures apart:
     "timeout" ignored the signal, "waiting" is an app that was asked and is still
-    open, "refused" and "changed" were never asked, "not_allowed" needs more rights.
+    open, "refused" and "changed" were never asked, "not_allowed" needs more rights,
+    and "restarted" is a background service that macOS started again.
     """
     success: bool
     message: str
@@ -84,9 +97,11 @@ SYSTEM_PROCESSES = {
 # somewhere in an app's name says nothing about what the app is doing.
 COPY_PROCESSES = {
     "cp", "mv", "gcp", "gmv", "dd", "gdd", "rsync", "openrsync", "ditto", "tar", "bsdtar", "gtar",
-    "cpio", "pax", "scp", "sftp", "zip", "unzip", "7z", "7za", "7zz", "hdiutil", "asr",
+    "cpio", "pax", "scp", "sftp", "sftp-server", "zip", "unzip", "7z", "7za", "7zz", "hdiutil", "asr",
     "rclone", "restic", "borg", "backupd", "desktopserviceshelper", "archive utility"
 }
+# These also wait for commands; they are only copying while they have a file open
+INTERACTIVE_COPY_PROCESSES = {"sftp", "sftp-server"}
 VM_PROCESSES = {
     "com.apple.virtualization.virtualmachine", "vmware-vmx", "prl_vm_app", "virtualboxvm",
     "vboxheadless", "qemulauncher", "hyperkit", "com.docker.hyperkit", "vfkit", "krunkit"
@@ -96,11 +111,16 @@ VM_PREFIXES = ("qemu-system-",)
 # virtual machine it is. While one is running, any of these may be the owner.
 VM_HOSTS = {"utm", "limactl", "tart", "com.docker.backend"}
 A_VIRTUAL_MACHINE = "a virtual machine"
+THIS_TOOL = "SafeEject"
 # The processes behind attached disk images
 IMAGE_PROCESSES = {"diskimages-helper", "diskimagesiod"}
 IGNORED_COMMANDS = {"lsof", "fuser", "safe_eject"}
 # Ancestors that say nothing about who really started a process
 LAUNCHER_PROCESSES = {"zsh", "bash", "fish", "sh", "login", "sudo", "tmux", "screen", "launchd"}
+SHELLS = {"zsh", "bash", "fish", "sh", "dash", "ksh", "tcsh", "csh"}
+# One of these may be showing the dashboard
+BROWSERS = {"safari", "google chrome", "firefox", "microsoft edge", "arc", "brave browser", "opera", "vivaldi",
+            "chromium", "orion", "duckduckgo", "zen", "dia", "comet", "chatgpt atlas"}
 
 CATEGORY_LABELS = {
     "ai": "AI agent",
@@ -122,12 +142,60 @@ CODE_SUFFIXES = (".dylib", ".so", ".node", ".bundle")
 APP_BUNDLE_RE = re.compile(r"/([^/]+)\.app/")
 # Programs that come with macOS live here; "Path Finder" or "SpotlightX" don't
 MACOS_PATHS = ("/System/", "/usr/", "/sbin/", "/bin/")
+# Everything in these folders is a background part of macOS, except the apps in the last ones
+MACOS_SERVICE_PATHS = ("/System/Library/", "/System/Cryptexes/App/usr/libexec/", "/usr/libexec/")
+MACOS_APP_PATHS = ("/System/Library/CoreServices/Applications/", "/System/Library/CoreServices/Installer.app/")
 # Apps people open themselves live here; other bundles are tools shipped as .app
 INSTALLED_APP_RE = re.compile(r"^(/System/|(/Users/[^/]+)?/Applications/)")
 # Where an app keeps the helpers that are part of it. Other folders, like Xcode's
 # Contents/Developer, hold separate tools, and login items are apps of their own.
 APP_HELPER_RE = re.compile(r"Contents/(MacOS|Frameworks|PlugIns|XPCServices|Helpers|Library(?!/LoginItems/))/")
+# Shared folders of other computers: there is no cable to unplug, and a lost server
+# can block whoever reads them
+NETWORK_FILESYSTEMS = {"smbfs", "afpfs", "nfs", "webdav", "cifs", "ftp"}
+# Said wherever a disk is called ejected: other disks can hang on the same cable
+UNPLUG_NOW = "You can unplug it now. If another disk uses the same cable, eject that one first."
 VERSION_RE = re.compile(r"\d+(\.\d+)+")
+# What lsof says about a disk or share that doesn't respond, followed by indented details
+LSOF_STAT_WARNING_RE = re.compile(r"lsof: WARNING: can't stat\(\) \S+ file system (/.*)")
+
+
+def utf8_env() -> dict[str, str]:
+    """Without a UTF-8 locale, lsof and ps write "ü" as an escape code and paths don't match."""
+    return {**os.environ, "LC_ALL": "en_US.UTF-8"}
+
+
+def _nfc(path: str) -> str:
+    """The same "ü" can be stored in two ways; some disks return the other one."""
+    return unicodedata.normalize("NFC", path)
+
+
+def mounted_path(path: str) -> str:
+    """
+    Resolves a volume path to the exact spelling macOS mounted it under. lsof doesn't
+    find a volume when an accented letter in its name is stored in the other way.
+    """
+    path = os.path.realpath(path)
+    if path.isascii():
+        return path
+    open_for_events_only, get_path = 0x8000, 50  # O_EVTONLY and F_GETPATH
+    try:
+        fd = os.open(path, open_for_events_only)
+        try:
+            return os.fsdecode(fcntl.fcntl(fd, get_path, bytes(1024)).split(b"\0")[0])
+        finally:
+            os.close(fd)
+    except OSError:
+        return path
+
+
+def volume_of(path: str, volumes: list[str]) -> Optional[str]:
+    """Returns which of the volumes a path is on, if any."""
+    path = _nfc(path)
+    for volume in sorted(volumes, key=len, reverse=True):
+        if path == _nfc(volume) or path.startswith(_nfc(volume).rstrip("/") + "/"):
+            return volume
+    return None
 
 
 def _matches_keyword(lowered: str, keyword: str) -> bool:
@@ -160,6 +228,8 @@ def classify_process(name: str, pid: int, executable: str = "") -> tuple[str, st
         if any(_matches_keyword(lowered, k) for k in keywords):
             return category, CATEGORY_LABELS[category], False
 
+    if executable.startswith(MACOS_SERVICE_PATHS) and not executable.startswith(MACOS_APP_PATHS):
+        return "system", CATEGORY_LABELS["system"], True
     return "app", CATEGORY_LABELS["app"], False
 
 
@@ -184,7 +254,8 @@ def app_name(executable: str) -> Optional[str]:
 def get_process_table() -> dict[int, tuple[int, str]]:
     """Maps each PID to (parent PID, executable path) with a single ps call. Best effort."""
     try:
-        res = subprocess.run(["ps", "-axo", "pid=,ppid=,comm="], capture_output=True, text=True, timeout=SCAN_TIMEOUT)
+        res = subprocess.run(["ps", "-axo", "pid=,ppid=,comm="], capture_output=True, encoding="utf-8",
+                             errors="replace", env=utf8_env(), timeout=SCAN_TIMEOUT)
     except (OSError, subprocess.SubprocessError):
         return {}
     table = {}
@@ -217,6 +288,60 @@ def process_start_times(pids: list[int]) -> Optional[dict[int, str]]:
         if pid.isdigit():
             found[int(pid)] = " ".join(started.split())
     return found
+
+
+class ProcessState(NamedTuple):
+    parent: int
+    status: str
+    command: str
+
+
+def process_states() -> dict[int, ProcessState]:
+    """Maps each PID to its parent, its ps status and its full command line. Best effort."""
+    try:
+        res = subprocess.run(["ps", "-axo", "pid=,ppid=,stat=,args="], capture_output=True, encoding="utf-8",
+                             errors="replace", env=utf8_env(), timeout=SCAN_TIMEOUT)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    states = {}
+    for line in res.stdout.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) >= 3 and parts[0].isdigit() and parts[1].isdigit():
+            states[int(parts[0])] = ProcessState(int(parts[1]), parts[2], parts[3] if len(parts) > 3 else "")
+    return states
+
+
+def is_interactive_shell(command: str) -> bool:
+    """True for a shell that waits for typed commands, not for one that runs a script."""
+    program, *arguments = command.split() or [""]
+    if os.path.basename(program).lstrip("-") not in SHELLS:
+        return False
+    flags = "".join(a[1:] for a in arguments if re.fullmatch(r"-[A-Za-z]+", a))
+    return "c" not in flags and ("i" in flags or all(a.startswith("-") for a in arguments))
+
+
+def is_prompt_helper(pid: int, states: dict[int, ProcessState]) -> bool:
+    """
+    True for what a prompt theme such as Powerlevel10k keeps running behind an idle
+    shell: gitstatusd, started from a copy of the shell itself.
+    """
+    state = states[pid]
+    if os.path.basename(state.command.split(" ")[0]).startswith("gitstatusd"):
+        return True
+    children = [p for p, other in states.items() if other.parent == pid]
+    return (bool(children) and state.parent in states and state.command == states[state.parent].command
+            and all(is_prompt_helper(p, states) for p in children))
+
+
+def service_labels() -> dict[int, str]:
+    """Maps PIDs to the background services other software set up for this user. Best effort."""
+    try:
+        res = subprocess.run(["launchctl", "list"], capture_output=True, text=True, timeout=SCAN_TIMEOUT)
+        rows = [line.split("\t", 2) for line in res.stdout.splitlines()]
+        return {int(row[0]): row[2] for row in rows if len(row) == 3 and row[0].isdigit()
+                and not row[2].startswith(("com.apple.", "application."))}
+    except Exception:
+        return {}
 
 
 def describe_origin(pid: int, table: dict[int, tuple[int, str]]) -> dict:
@@ -268,6 +393,11 @@ def ancestors(pid: int, table: dict[int, tuple[int, str]]) -> list[int]:
     return found
 
 
+def own_ancestors(table: dict[int, tuple[int, str]]) -> set[int]:
+    """The programs SafeEject was started from. Closing one of them can close SafeEject."""
+    return {os.getppid(), *ancestors(os.getpid(), table)}
+
+
 def main_app_pid(pid: int, table: dict[int, tuple[int, str]]) -> Optional[int]:
     """
     Finds the process to ask when an app has to quit: "Cursor Helper (Plugin)"
@@ -317,6 +447,14 @@ def get_username(uid_val: str) -> str:
         return str(uid_val)
 
 
+def is_network_mount(source: str, fs_type: str) -> bool:
+    """
+    True for what isn't on a disk of this Mac. macFUSE serves both: sshfs shows an
+    address as its source, while a driver such as NTFS-3G shows the disk.
+    """
+    return fs_type in NETWORK_FILESYSTEMS or ("fuse" in fs_type and not source.startswith("/dev/"))
+
+
 def get_volume_info(mount_point: str) -> Optional[dict]:
     """Reads volume details with diskutil info -plist."""
     try:
@@ -361,19 +499,19 @@ def get_volume_info(mount_point: str) -> Optional[dict]:
         is_ejectable = plist.get("Ejectable", False)
 
         return {
-            "name": plist.get("VolumeName") or os.path.basename(mount_point) or "Untitled",
+            # Two disks can have the same name, but never the same folder in /Volumes. That one
+            # also stays the same when the other disk is gone, and the commands accept it.
+            "name": os.path.basename(mount_point) or plist.get("VolumeName") or "Untitled",
             "mount_point": mount_point,
-            "device": plist.get("DeviceIdentifier") or "",
-            "device_node": plist.get("DeviceNode") or "",
+            # Tells whether a disk that is connected again is the one from before
+            "uuid": plist.get("VolumeUUID") or "",
             "fs_type": plist.get("FilesystemUserVisibleName") or plist.get("FilesystemName") or "APFS",
             "bus_protocol": plist.get("BusProtocol") or "Unknown",
             "total_size": total_size,
-            "free_space": free_space,
             "used_space": used_space,
             "used_percent": used_percent,
             "is_external": is_external,
             "is_ejectable": is_ejectable,
-            "is_apfs": "apfs" in str(plist.get("FilesystemPersonality", "")).lower(),
             "is_system_root": mount_point == "/",
         }
     except Exception:
@@ -387,17 +525,13 @@ def get_volume_info(mount_point: str) -> Optional[dict]:
             return {
                 "name": os.path.basename(mount_point) or "Disk",
                 "mount_point": mount_point,
-                "device": "",
-                "device_node": "",
                 "fs_type": "Unknown",
                 "bus_protocol": "External" if mount_point.startswith("/Volumes/") else "Internal",
                 "total_size": total,
-                "free_space": free,
                 "used_space": used,
                 "used_percent": pct,
                 "is_external": mount_point.startswith("/Volumes/"),
                 "is_ejectable": mount_point.startswith("/Volumes/"),
-                "is_apfs": True,
                 "is_system_root": mount_point == "/",
             }
         except Exception:
@@ -405,19 +539,27 @@ def get_volume_info(mount_point: str) -> Optional[dict]:
 
 
 def list_all_volumes() -> list[dict]:
-    """Lists every reachable volume mounted on this Mac."""
+    """Lists every reachable volume mounted on this Mac, except network shares."""
     volumes = []
     seen_mounts = set()
 
     # 1. Find volumes under /Volumes/ and the root volume in `mount` output
     try:
-        res = subprocess.run(["mount"], capture_output=True, text=True, check=True)
+        res = subprocess.run(["mount"], capture_output=True, text=True, check=True, timeout=SCAN_TIMEOUT)
         for line in res.stdout.splitlines():
             # Format: /dev/disk7s1 on /Volumes/MyDisk (apfs, ...)
             if " on " in line and " (" in line:
                 try:
-                    after_on = line.split(" on ", 1)[1]
-                    mount_path = after_on.split(" (", 1)[0].strip()
+                    source, rest = line.split(" on ", 1)
+                    after_on, _, options = rest.rpartition(" (")
+                    mount_path = after_on.strip()
+                    if is_network_mount(source, re.split(r"[,)]", options)[0]):
+                        seen_mounts.add(mount_path)
+                        continue
+                    # Mounts that Finder hides too, such as older Time Machine backups
+                    if mount_path != "/" and ("nobrowse" in re.split(r"[,) ]+", options) or "/." in mount_path):
+                        seen_mounts.add(mount_path)
+                        continue
                     if mount_path.startswith("/Volumes/") or mount_path == "/":
                         if mount_path not in seen_mounts and os.path.exists(mount_path):
                             info = get_volume_info(mount_path)
@@ -435,7 +577,7 @@ def list_all_volumes() -> list[dict]:
         try:
             for entry in os.listdir(volumes_dir):
                 full_path = os.path.join(volumes_dir, entry)
-                if full_path not in seen_mounts and os.path.ismount(full_path):
+                if not entry.startswith(".") and full_path not in seen_mounts and os.path.ismount(full_path):
                     info = get_volume_info(full_path)
                     if info:
                         volumes.append(info)
@@ -454,27 +596,50 @@ def list_all_volumes() -> list[dict]:
     return volumes
 
 
-def get_disk_locks(volume_path: str) -> LockList:
+def unrelated_scan_notes(warnings: str, volumes: list[str]) -> Optional[list[str]]:
+    """
+    Turns lsof's complaints about other disks, such as a lost network share, into notes.
+    Returns None when anything else was reported: then the scan can't be trusted.
+    """
+    paths = []
+    for line in warnings.strip().splitlines():
+        match = LSOF_STAT_WARNING_RE.fullmatch(line)
+        if match:
+            paths.append(match.group(1))
+        elif not paths or not re.fullmatch(r'\s+(Output information may be incomplete\.|assuming "dev=\w+" from mount table)', line):
+            return None
+    if any(volume_of(path, volumes) or volume_of(volume, [path]) for path in paths for volume in volumes):
+        return None
+    return [f"'{path}' doesn't respond, so it was left out. This doesn't affect the disk you scanned." for path in paths]
+
+
+def get_disk_locks(volume_path: str, others: Optional[list[str]] = ()) -> LockList:
     """
     Finds every process holding files on the given volume, and how it holds them.
+    "others" are more volumes to scan with it, or None when they couldn't be found out.
     Scans with lsof; raises LockScanError when the command fails or is incomplete.
     """
-    norm_path = os.path.realpath(volume_path)
+    norm_path = mounted_path(volume_path)
     if not os.path.exists(norm_path):
         raise LockScanError("The volume path doesn't exist or can't be read.")
+    if not os.path.ismount(norm_path):
+        raise LockScanError("That isn't a mounted disk.")
 
     processes: dict[int, dict] = {}
     my_pid = os.getpid()
-    prefix = norm_path.rstrip("/") + "/"
+    volumes = [norm_path, *(others or [])]
 
     # List open files, working directories, file types and descriptors (-F pcuftn).
     # cwd="/" keeps lsof itself from holding the disk and showing up as a ghost PID.
     try:
-        cmd = ["lsof", "-F", "pcuftn", "+f", "--", norm_path]
-        res = subprocess.run(cmd, capture_output=True, text=True, cwd="/", timeout=SCAN_TIMEOUT)
+        # -S keeps the wait for a lost network share shorter than the time limit below.
+        cmd = ["lsof", "-S", "5", "-F", "pcuftn", "+f", "--", *volumes]
+        res = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", env=utf8_env(),
+                             cwd="/", timeout=SCAN_TIMEOUT)
         # lsof exits with 1 and an empty stderr when nothing matches.
         # Warnings can mean a partial scan, and a partial scan can't be trusted.
-        if res.returncode not in (0, 1) or res.stderr.strip():
+        notes = unrelated_scan_notes(res.stderr, volumes)
+        if res.returncode not in (0, 1) or notes is None:
             raise LockScanError(res.stderr.strip() or f"lsof exited with code {res.returncode}")
         curr_pid: Optional[int] = None
         curr_fd = ""
@@ -521,7 +686,7 @@ def get_disk_locks(volume_path: str) -> LockList:
             elif tag == "t":
                 curr_type = val
             elif tag == "n":
-                if val == norm_path or val.startswith(prefix):
+                if volume_of(val, volumes):
                     processes[curr_pid]["files"].setdefault(val, (curr_fd, curr_type))
 
     except LockScanError:
@@ -531,9 +696,11 @@ def get_disk_locks(volume_path: str) -> LockList:
 
     table = get_process_table() if processes else {}
     # The system disk is never ejected, so nobody needs to finish anything on it
-    images = [] if norm_path == "/" else attached_image_locks(norm_path)
-    backups = [] if norm_path == "/" else time_machine_locks(norm_path, table)
+    images = [] if norm_path == "/" else attached_image_locks(volumes)
+    backups = [] if norm_path == "/" else time_machine_locks(volumes, table)
     warnings = []
+    if others is None:
+        warnings.append("Couldn't check for other volumes on the same disk.")
     if images is None:
         warnings.append("Couldn't check for attached disk images. Look for them in Finder before you eject.")
     if backups is None:
@@ -542,7 +709,7 @@ def get_disk_locks(volume_path: str) -> LockList:
     # What macOS itself reports is more precise than the helper process lsof may show
     known = {lock["pid"] for lock in unseen}
     started = process_start_times(list(processes)) or {}
-    results = LockList(warnings=warnings)
+    results = LockList(warnings=warnings, notes=notes, also_ejects=others or [])
 
     for pid, data in processes.items():
         if pid in known:
@@ -566,6 +733,8 @@ def get_disk_locks(volume_path: str) -> LockList:
         main_pid = None if is_system else main_app_pid(pid, table)
         paths = sorted(data["files"])
         kinds = {path: lock_kind(fd, file_type, path, executable) for path, (fd, file_type) in data["files"].items()}
+        if name.lower() in INTERACTIVE_COPY_PROCESSES and not {"file", "database", "mapped"} & set(kinds.values()):
+            cat_id, cat_label = "terminal", CATEGORY_LABELS["terminal"]
 
         results.append({
             "pid": pid,
@@ -582,7 +751,9 @@ def get_disk_locks(volume_path: str) -> LockList:
             "quits_app": app_name(executable) if main_pid not in (None, pid) else None,
             "runs_work": None,
             "can_quit": cat_id != "image",
+            "is_browser": (app_name(executable) or name).lower() in BROWSERS,
             "mounts": [],
+            "volumes": sorted({volume_of(path, volumes) for path in paths}) or [norm_path],
             "kinds": sorted(set(kinds.values())),
             "file_count": len(paths),
             "files": [{"path": p, "kind": kinds[p]} for p in paths[:MAX_FILES_PER_PROCESS]],
@@ -605,6 +776,12 @@ def add_advice(locks: list[dict]) -> None:
             lock["advice"] = work_message(lock)
         else:
             lock["advice"] = owner_message(lock) if lock.get("runs_work") else None
+            if lock["is_system"] and lock["name"] == "Finder":
+                lock["advice"] = ("Finder lets go of the disk by itself, but not while it is copying files. "
+                                  "Check that no copy is running.")
+            elif lock.get("is_browser") and not lock["advice"]:
+                lock["advice"] = (f"If this page is open in {lock['quits_app'] or lock['name']}, quitting it closes the page "
+                                  "before the disk is ejected. Open the page in another browser first.")
 
 
 def mark_work_owners(locks: list[dict], table: dict[int, tuple[int, str]]) -> None:
@@ -612,7 +789,9 @@ def mark_work_owners(locks: list[dict], table: dict[int, tuple[int, str]]) -> No
     Marks programs that would take a running copy or virtual machine down with
     them: the shell or agent that started it, or the app it is a part of. For
     virtual machines this includes the known programs that could be the owner.
+    The programs SafeEject itself runs in are marked in the same way.
     """
+    own = own_ancestors(table)
     work = [lock for lock in locks if lock["category_id"] in WORK_CATEGORIES]
     has_vm = any(lock["category_id"] == "vm" for lock in work)
     for lock in locks:
@@ -627,57 +806,66 @@ def mark_work_owners(locks: list[dict], table: dict[int, tuple[int, str]]) -> No
         else:
             if has_vm and lock["name"].lower() in VM_HOSTS:
                 lock["runs_work"] = A_VIRTUAL_MACHINE
+            elif target in own or lock["pid"] in own:
+                lock["runs_work"] = THIS_TOOL
 
 
-def _reported_lock(pid: int, name: str, user: str, category: str, path: str, mounts: list[str]) -> dict:
+def _reported_lock(pid: int, name: str, user: str, category: str, path: str, volume: str,
+                   mounts: list[str]) -> dict:
     """A lock macOS reports itself. There is no process here the user could sensibly quit."""
     return {
         "pid": pid, "name": name, "executable": "", "started": "", "user": user,
         "category_id": category, "category_label": CATEGORY_LABELS[category], "is_system": False,
         "origin": {"app": None, "own_app": False, "parent": None},
-        "quits_app": None, "runs_work": None, "can_quit": False, "mounts": mounts,
-        "kinds": ["file"], "file_count": 1, "files": [{"path": path, "kind": "file"}],
+        "quits_app": None, "runs_work": None, "can_quit": False, "is_browser": False, "mounts": mounts,
+        "volumes": [volume], "kinds": ["file"], "file_count": 1, "files": [{"path": path, "kind": "file"}],
     }
 
 
-def attached_image_locks(volume_path: str) -> Optional[list[dict]]:
+def attached_image_locks(volumes: list[str]) -> Optional[list[dict]]:
     """
-    Finds attached disk images whose file is on the volume. The process behind an
+    Finds attached disk images whose file is on one of the volumes. The process behind an
     image can belong to macOS, and then lsof doesn't show it. Returns None when
     macOS doesn't answer, which must not be read as "no images".
     """
-    prefix = volume_path.rstrip("/") + "/"
     locks = []
     try:
         res = subprocess.run(["hdiutil", "info", "-plist"], capture_output=True, timeout=SCAN_TIMEOUT)
         for image in plistlib.loads(res.stdout).get("images", []):
             path = os.path.realpath(image.get("image-path") or "/")
-            if not path.startswith(prefix):
+            volume = volume_of(path, volumes)
+            if not volume:
                 continue
             mounts = [e["mount-point"] for e in image.get("system-entities", []) if e.get("mount-point")]
             locks.append(_reported_lock(int(image.get("hdid-pid") or 0), os.path.basename(path),
-                                        get_username(image.get("owner-uid", "n/a")), "image", path, mounts))
+                                        get_username(image.get("owner-uid", "n/a")), "image", path, volume, mounts))
     except Exception:
         return None
     return locks
 
 
-def time_machine_locks(volume_path: str, table: dict[int, tuple[int, str]]) -> Optional[list[dict]]:
+def time_machine_locks(volumes: list[str], table: dict[int, tuple[int, str]]) -> Optional[list[dict]]:
     """
-    Reports a Time Machine backup that is writing to the volume right now. backupd
+    Reports a Time Machine backup that is writing to one of the volumes right now. backupd
     runs as root, so lsof doesn't show it to a normal user. None means unknown.
     """
     try:
         res = subprocess.run(["tmutil", "status", "-X"], capture_output=True, timeout=SCAN_TIMEOUT)
         status = plistlib.loads(res.stdout)
-        target = os.path.realpath(status.get("DestinationMountPoint") or "/")
-        if not status.get("Running") or not (target + "/").startswith(volume_path.rstrip("/") + "/"):
+        if not status.get("Running"):
+            return []
+        # A backup that is just starting doesn't have to name its disk yet
+        if not status.get("DestinationMountPoint"):
+            return None
+        target = os.path.realpath(status["DestinationMountPoint"])
+        volume = volume_of(target, volumes)
+        if not volume:
             return []
     except Exception:
         return None
     table = table or get_process_table()
     pid = next((p for p, (_, path) in table.items() if display_name(path) == "backupd"), 0)
-    return [_reported_lock(pid, "Time Machine", "root", "copy", target, [])]
+    return [_reported_lock(pid, "Time Machine", "root", "copy", target, volume, [])]
 
 
 def work_message(lock: dict) -> str:
@@ -695,9 +883,16 @@ def work_message(lock: dict) -> str:
 
 def owner_message(lock: dict) -> str:
     """Says why a program is left out of a bulk close."""
+    if lock["runs_work"] == THIS_TOOL:
+        return own_message(f"{lock['name']} (PID {lock['pid']})")
     runs = "may be running" if lock["runs_work"] == A_VIRTUAL_MACHINE else "is running"
     return (f"{lock['name']} (PID {lock['pid']}) {runs} {lock['runs_work']}, which would stop with it. "
             "Let that finish or shut it down first.")
+
+
+def own_message(who: str) -> str:
+    return (f"SafeEject was started from {who}, so it leaves that open. Start SafeEject from a window that isn't on "
+            "this disk, or run cd ~ there first.")
 
 
 class RunningApp(NamedTuple):
@@ -791,8 +986,7 @@ class QuitRequest:
 def _is_part_of_macos(pid: int, executable: str) -> bool:
     """macOS restarts its own agents after a signal, but not always after a normal quit."""
     return (classify_process(display_name(executable), pid, executable)[2]
-            or (executable.startswith("/System/Library/")
-                and not executable.startswith("/System/Library/CoreServices/Applications/")))
+            or (executable.startswith("/System/Library/") and not executable.startswith(MACOS_APP_PATHS)))
 
 
 def find_app_to_quit(pid: int, table: dict[int, tuple[int, str]],
@@ -857,6 +1051,7 @@ def terminate_processes(pids: list[int], force: bool = False,
     Closes processes. Apps are asked to quit the way the Dock does it, so they can
     offer to save open documents; command-line tools get SIGTERM. An app never gets
     a signal instead of the request: only force=True does that, with SIGKILL.
+    A shell at an empty prompt ignores SIGTERM and gets SIGHUP, as if its window closed.
     "started" holds the start times from the scan; a PID that has been handed to
     another program since then is left alone.
     """
@@ -864,7 +1059,9 @@ def terminate_processes(pids: list[int], force: bool = False,
     waiting: dict[int, Optional[RunningApp]] = {}
     requests: dict[int, QuitRequest] = {}
     targets = [pid for pid in dict.fromkeys(pids) if pid > 1 and pid != os.getpid()]
-    table = get_process_table() if targets and not force else {}
+    table = get_process_table() if targets else {}
+    own = own_ancestors(table)
+    services = service_labels() if targets else {}
     apps = list_running_apps() if targets and not force else []
     # Checked last, right before anything is sent
     running = process_start_times(targets) if started is not None else None
@@ -884,6 +1081,10 @@ def terminate_processes(pids: list[int], force: bool = False,
         if isinstance(app, QuitResult):
             results[pid] = app
             continue
+        if app is None and pid in own:
+            name = display_name(table.get(pid, (0, ""))[1]) or "another program"
+            results[pid] = QuitResult(False, own_message(f"{name} (PID {pid})"), "refused")
+            continue
         try:
             if app is None:
                 os.kill(pid, signal.SIGKILL if force else signal.SIGTERM)
@@ -899,6 +1100,9 @@ def terminate_processes(pids: list[int], force: bool = False,
 
     start = time.monotonic()
     leftover_helpers: set[int] = set()
+    next_look = 0.2
+    hung_up: dict[int, float] = {}
+    busy_shells: dict[int, str] = {}
     while waiting:
         for pid, app in list(waiting.items()):
             result = _check_exit(pid, app, requests, leftover_helpers, force)
@@ -908,12 +1112,35 @@ def terminate_processes(pids: list[int], force: bool = False,
         if not waiting:
             break
         elapsed = time.monotonic() - start
+        if elapsed >= next_look and None in waiting.values():
+            next_look = elapsed + 0.5
+            states = process_states()
+            for pid in [pid for pid, app in waiting.items() if app is None and pid in states]:
+                running = [p for p, state in states.items() if state.parent == pid
+                           and not state.status.startswith("Z") and not is_prompt_helper(p, states)]
+                if states[pid].status.startswith("Z"):
+                    # It has exited and let go of the disk; only its parent hasn't noticed
+                    results[pid] = QuitResult(True, f"PID {pid} {'force quit' if force else 'quit normally'}.")
+                    del waiting[pid]
+                elif not force and pid not in hung_up and is_interactive_shell(states[pid].command):
+                    others = [p for p in running if p not in targets]
+                    busy_shells[pid] = display_name(states[others[0]].command.split(" ")[0]) if others else ""
+                    if not running:
+                        hung_up[pid] = elapsed
+                        try:
+                            os.kill(pid, signal.SIGHUP)
+                        except (ProcessLookupError, PermissionError):
+                            pass
         for pid, app in list(waiting.items()):
             if app and elapsed >= APP_QUIT_TIMEOUT:
                 results[pid] = QuitResult(False, f"{app.name} was asked to quit but is still open. It may be asking "
                                                  "whether to save your work. Answer it, then try again.", "waiting")
                 del waiting[pid]
-            elif not app and elapsed >= PROCESS_EXIT_TIMEOUT:
+            elif not app and elapsed >= PROCESS_EXIT_TIMEOUT and busy_shells.get(pid):
+                results[pid] = QuitResult(False, f"The shell with PID {pid} is still running {busy_shells[pid]}. Finish that "
+                                                 "in its window, or run cd ~ there. Then try again.", "waiting")
+                del waiting[pid]
+            elif not app and elapsed >= hung_up.get(pid, 0) + PROCESS_EXIT_TIMEOUT:
                 results[pid] = QuitResult(False, f"PID {pid} got the signal but didn't exit within "
                                                  f"{PROCESS_EXIT_TIMEOUT} seconds.", "timeout")
                 del waiting[pid]
@@ -922,6 +1149,35 @@ def terminate_processes(pids: list[int], force: bool = False,
 
     for request in requests.values():
         request.close()
+    return report_restarts(results, table, services)
+
+
+def report_restarts(results: dict[int, QuitResult], table: dict[int, tuple[int, str]],
+                    services: dict[int, str]) -> dict[int, QuitResult]:
+    """
+    Finds the closed programs that belong to a background service macOS starts again,
+    such as one from "brew services". Closing those over and over leads nowhere.
+    """
+    labels = {}
+    for pid, result in results.items():
+        label = next((services[p] for p in [pid, *ancestors(pid, table)] if p in services), None)
+        if result.success and label:
+            labels[pid] = label
+    deadline = time.monotonic() + 1 if labels else 0
+    while labels:
+        back = {label for pid, label in service_labels().items() if pid not in services}
+        for pid in [pid for pid, label in labels.items() if label in back]:
+            label = labels.pop(pid)
+            name = display_name(table.get(pid, (0, ""))[1]) or f"PID {pid}"
+            if label.startswith("homebrew.mxcl."):
+                command = f"brew services stop {label[len('homebrew.mxcl.'):]}"
+            else:
+                command = f"launchctl bootout {f'gui/{os.getuid()}' if os.getuid() else 'system'}/{label}"
+            results[pid] = QuitResult(False, f"{name} is a background service that starts again by itself. "
+                                             f"Stop it in Terminal, then try again: {command}", "restarted")
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.1)
     return results
 
 
@@ -958,11 +1214,11 @@ def terminate_process(pid: int, force: bool = False, started: Optional[str] = No
     return terminate_processes([pid], force=force, started=None if started is None else {pid: started})[pid]
 
 
-def close_locks(locks: list[dict], include_system: bool, only: Optional[dict[int, Optional[str]]],
+def close_locks(locks: list[dict], only: Optional[dict[int, Optional[str]]],
                 close: Callable[[list[dict]], dict[int, QuitResult]]) -> dict:
     """
-    Closes the given locks in one go. Copies, virtual machines and disk images are
-    always left alone, together with the programs that would take them down.
+    Closes the given locks in one go. macOS services, copies, virtual machines and disk
+    images are always left alone, together with the programs that would take them down.
     With "only", nothing but these processes (PID and start time) is closed: those
     are the ones the user saw and agreed to.
     """
@@ -970,10 +1226,7 @@ def close_locks(locks: list[dict], include_system: bool, only: Optional[dict[int
     for item in locks:
         entry = {"pid": item["pid"], "name": item["name"]}
         if item["is_system"]:
-            if include_system:
-                closing.append(item)
-            else:
-                skipped.append({**entry, "reason": "macOS service"})
+            skipped.append({**entry, "reason": "macOS service"})
         elif item.get("category_id") in WORK_CATEGORIES:
             held.append({**entry, "category_id": item["category_id"], "reason": work_message(item)})
         elif item.get("runs_work"):
@@ -1011,26 +1264,35 @@ def scan_failure(error: Exception) -> dict:
     }
 
 
-def terminate_all_locks(volume_path: str, force: bool = False, include_system: bool = False,
+BULK_CLOSE_REFUSED = "Programs can only be closed all at once on a disk under /Volumes, never on the system disk."
+
+
+def terminate_all_locks(volume_path: str, force: bool = False,
                         only: Optional[dict[int, Optional[str]]] = None) -> dict:
     """Closes the processes holding the volume, except work that must not be cut short."""
     try:
-        if os.path.realpath(volume_path) == "/":
-            raise LockScanError("Processes on the system disk can't be closed in bulk.")
-        locks = get_disk_locks(volume_path)
+        norm_path = mounted_path(volume_path)
+        if not is_external_mount(norm_path):
+            raise LockScanError(BULK_CLOSE_REFUSED)
+        # Programs on another volume of the same disk are only closed when the user agreed to them
+        locks = get_whole_disk_locks(volume_path) if only else get_disk_locks(volume_path)
+        locks = [lock for lock in locks if norm_path in lock.get("volumes", [norm_path]) or lock["pid"] in (only or {})]
     except LockScanError as e:
         return scan_failure(e)
-    return close_locks(locks, include_system, only, lambda items: terminate_processes(
+    return close_locks(locks, only, lambda items: terminate_processes(
         [item["pid"] for item in items], force=force, started={item["pid"]: item.get("started", "") for item in items}))
 
 
-def volumes_on_same_disk(mount_point: str) -> list[str]:
-    """Lists where the other volumes of the same physical disk are mounted. Best effort."""
+def volumes_on_same_disk(mount_point: str) -> Optional[list[str]]:
+    """
+    Lists where the other volumes of the same physical disk are mounted: ejecting one
+    of them ejects them all. Returns None when macOS doesn't say.
+    """
     try:
         res = subprocess.run(["diskutil", "list", "-plist"], capture_output=True, timeout=SCAN_TIMEOUT)
         entries = plistlib.loads(res.stdout).get("AllDisksAndPartitions", [])
     except Exception:
-        return []
+        return None
     disks: dict[str, set] = {}
     for entry in entries:
         # An APFS container is listed as a disk of its own; its store names the real one
@@ -1039,9 +1301,20 @@ def volumes_on_same_disk(mount_point: str) -> list[str]:
         volumes = [entry, *entry.get("Partitions", []), *entry.get("APFSVolumes", [])]
         disks.setdefault(disk, set()).update(v["MountPoint"] for v in volumes if v.get("MountPoint"))
     for mounts in disks.values():
-        if mount_point in mounts:
-            return sorted(mounts - {mount_point})
+        others = sorted(mounted_path(m) for m in mounts if _nfc(m) != _nfc(mount_point))
+        # The disk macOS runs from is never ejected as a whole
+        if len(others) < len(mounts) and "/" not in mounts:
+            return others
     return []
+
+
+def count_processes(count: int) -> str:
+    return f"{count} process{'' if count == 1 else 'es'}"
+
+
+def get_whole_disk_locks(volume_path: str) -> LockList:
+    """Scans a volume together with the other volumes that are ejected with it."""
+    return get_disk_locks(volume_path, volumes_on_same_disk(mounted_path(volume_path)))
 
 
 def eject_blocked(blocking: list[dict]) -> dict:
@@ -1051,7 +1324,8 @@ def eject_blocked(blocking: list[dict]) -> dict:
         return {"success": False, "stage": "work_in_progress", "remaining_locks": blocking,
                 "message": "The disk wasn't ejected. " + " ".join(work_message(lock) for lock in work)}
     return {"success": False, "stage": "locks_detected", "remaining_locks": blocking,
-            "message": f"{len(blocking)} process(es) are still using the disk. Close them first."}
+            "message": f"{count_processes(len(blocking))} {'is' if len(blocking) == 1 else 'are'} still using the disk. "
+                       f"Close {'it' if len(blocking) == 1 else 'them'} first."}
 
 
 def unmounted_only(volume_path: str, others: list[str], detail: str) -> dict:
@@ -1064,10 +1338,31 @@ def unmounted_only(volume_path: str, others: list[str], detail: str) -> dict:
     return {
         "success": False,
         "stage": "unmounted_only",
-        "message": f"Don't unplug the cable yet. '{volume_path}' was unmounted, but macOS couldn't eject the disk. {advice}",
+        "message": f"Don't unplug the cable yet. '{os.path.basename(volume_path.rstrip('/'))}' was unmounted, but macOS couldn't eject the disk. {advice}",
         "still_mounted": others,
         "detail": detail,
     }
+
+
+def still_writing(volume_path: str) -> dict:
+    """macOS took too long, so the disk may still be in use, or be ejected any moment."""
+    return {
+        "success": False,
+        "stage": "still_writing",
+        "message": f"Don't unplug the cable yet. macOS didn't finish with '{os.path.basename(volume_path)}' in time and may "
+                   "still be writing to it. Wait until the disk is gone from Finder and Disk Utility, or try again in a few minutes.",
+    }
+
+
+def name_blockers(result: dict, blocking: list[dict], norm_path: str) -> dict:
+    """Adds what the user can't see in a plain count: other volumes, and SafeEject's own window."""
+    for lock in blocking:
+        elsewhere = [os.path.basename(v) for v in lock.get("volumes", []) if v != norm_path]
+        if elsewhere and norm_path not in lock["volumes"]:
+            result["message"] += f" {lock['name']} (PID {lock['pid']}) uses '{elsewhere[0]}', which is on the same disk."
+        if lock.get("runs_work") == THIS_TOOL:
+            result["message"] += " " + owner_message(lock)
+    return result
 
 
 def safe_eject_volume(volume_path: str) -> dict:
@@ -1077,40 +1372,43 @@ def safe_eject_volume(volume_path: str) -> dict:
     3. Runs diskutil eject, or diskutil unmount as a fallback. Only an ejected disk
        counts as a success: after an unmount it still isn't safe to unplug.
     """
-    norm_path = os.path.realpath(volume_path)
+    norm_path = mounted_path(volume_path)
 
-    if norm_path == "/" or not os.path.ismount(norm_path):
+    if norm_path == "/" or norm_path.startswith("/System/") or not os.path.ismount(norm_path):
         return {"success": False, "stage": "invalid_volume", "message": "Pick a mounted external disk. The system disk can't be ejected."}
 
     # Don't run sync or diskutil until a lock scan has completed.
+    others = volumes_on_same_disk(norm_path)
     try:
-        remaining_locks = get_disk_locks(norm_path)
+        remaining_locks = get_disk_locks(norm_path, others)
     except LockScanError as e:
         return {"success": False, "stage": "scan_failed", "message": str(e)}
     # macOS services such as Spotlight and fseventsd let go of a volume by
     # themselves when it is ejected, so only other processes block.
     blocking = [lock for lock in remaining_locks if not lock.get("is_system")]
     if blocking:
-        return eject_blocked(blocking)
+        return name_blockers(eject_blocked(blocking), blocking, norm_path)
 
-    others = volumes_on_same_disk(norm_path)
+    others = others or []
     try:
-        subprocess.run(["sync"], check=True, timeout=SCAN_TIMEOUT)
+        subprocess.run(["sync"], check=True, timeout=EJECT_TIMEOUT)
         # Try eject first
         cmd_eject = ["diskutil", "eject", norm_path]
-        res = subprocess.run(cmd_eject, capture_output=True, text=True, timeout=30)
+        res = subprocess.run(cmd_eject, capture_output=True, text=True, timeout=EJECT_TIMEOUT)
         if res.returncode == 0:
             return {
                 "success": True,
-                "message": f"'{volume_path}' was ejected. You can unplug it now.",
+                "message": f"'{os.path.basename(norm_path)}' was ejected. {UNPLUG_NOW}",
                 "output": res.stdout.strip(),
+                "also_ejected": others,
             }
 
         # A failed eject can still have unmounted some volumes, this one included
         error = res.stderr.strip()
         unmounted = not os.path.ismount(norm_path)
         if not unmounted:
-            res_un = subprocess.run(["diskutil", "unmount", norm_path], capture_output=True, text=True, timeout=30)
+            res_un = subprocess.run(["diskutil", "unmount", norm_path], capture_output=True, text=True,
+                                    timeout=EJECT_TIMEOUT)
             unmounted = res_un.returncode == 0
             error = error or res_un.stderr.strip()
         if unmounted:
@@ -1121,6 +1419,8 @@ def safe_eject_volume(volume_path: str) -> dict:
             "stage": "eject_failed",
             "message": f"Couldn't eject the disk: {error or 'unknown error'}",
         }
+    except subprocess.TimeoutExpired:
+        return still_writing(norm_path)
     except Exception as e:
         return {
             "success": False,
@@ -1215,11 +1515,15 @@ def notify(title: str, message: str) -> None:
         pass
 
 
+# The disk may look ejected, but must not be unplugged yet
+UNPLUG_WARNING_STAGES = {"unmounted_only", "still_writing"}
+
+
 def notify_eject(result: dict) -> None:
     """Announces an ejected disk, and warns when it only looks ejected."""
     if result.get("success"):
         notify("SafeEject", result["message"])
-    elif result.get("stage") == "unmounted_only":
+    elif result.get("stage") in UNPLUG_WARNING_STAGES:
         notify("Don't unplug the disk yet", result["message"])
 
 
@@ -1232,14 +1536,13 @@ class LiveBackend:
         return list_all_volumes()
 
     def locks(self, volume: str) -> list[dict]:
-        return get_disk_locks(volume)
+        return get_whole_disk_locks(volume)
 
     def kill(self, pid: int, force: bool, started: Optional[str] = None) -> QuitResult:
         return terminate_process(pid, force=force, started=started)
 
-    def kill_all(self, volume: str, force: bool, include_system: bool,
-                 only: Optional[dict[int, Optional[str]]] = None) -> dict:
-        return terminate_all_locks(volume, force=force, include_system=include_system, only=only)
+    def kill_all(self, volume: str, force: bool, only: Optional[dict[int, Optional[str]]] = None) -> dict:
+        return terminate_all_locks(volume, force=force, only=only)
 
     def eject(self, volume: str) -> dict:
         result = safe_eject_volume(volume)
@@ -1263,7 +1566,7 @@ def _demo_lock(pid, executable, user, origin, files, quits_app=None):
         "pid": pid, "name": name, "executable": executable, "started": "demo", "user": user,
         "category_id": cat_id, "category_label": cat_label, "is_system": is_system,
         "origin": {"app": None, "own_app": False, "parent": None, **origin},
-        "quits_app": quits_app, "runs_work": None, "can_quit": True, "mounts": [],
+        "quits_app": quits_app, "runs_work": None, "can_quit": True, "is_browser": False, "mounts": [], "volumes": [],
         "kinds": sorted({kind for _, kind in files}),
         "file_count": len(files),
         "files": [{"path": path, "kind": kind} for path, kind in files],
@@ -1347,13 +1650,12 @@ class DemoBackend:
                     return QuitResult(True, f"{who} {'force quit' if force else 'quit normally'}.")
         return QuitResult(True, f"PID {pid} isn't running anymore.")
 
-    def kill_all(self, volume: str, force: bool, include_system: bool,
-                 only: Optional[dict[int, Optional[str]]] = None) -> dict:
+    def kill_all(self, volume: str, force: bool, only: Optional[dict[int, Optional[str]]] = None) -> dict:
         try:
             locks = self.locks(volume)
         except LockScanError as e:
             return scan_failure(e)
-        return close_locks(locks, include_system, only,
+        return close_locks(locks, only,
                            lambda items: {item["pid"]: self.kill(item["pid"], force) for item in items})
 
     def eject(self, volume: str) -> dict:
@@ -1368,7 +1670,7 @@ class DemoBackend:
             return eject_blocked(blocking)
         self._volumes.remove(vol)
         self._locks.pop(volume, None)
-        return {"success": True, "message": f"'{volume}' was ejected. You can unplug it now."}
+        return {"success": True, "message": f"'{vol['name']}' was ejected. {UNPLUG_NOW}"}
 
     def spotlight_status(self, volume: str) -> Optional[bool]:
         return self._spotlight.get(volume)
@@ -1389,6 +1691,13 @@ class SafeEjectHandler(SimpleHTTPRequestHandler):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=str(WEB_DIR), **kwargs)
+
+    def handle(self):
+        # A tab that is closed or reloaded doesn't wait for the scan it asked for
+        try:
+            super().handle()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def _validate_source(self) -> bool:
         """Checks Host, Origin and the browser's fetch site against the server address."""
@@ -1416,6 +1725,18 @@ class SafeEjectHandler(SimpleHTTPRequestHandler):
             return False
         return True
 
+    def _validate_token(self) -> bool:
+        """
+        Checks the token of this launch. It is only handed out in the address that is
+        opened and printed at the start, so other users of this Mac can't get it here.
+        """
+        token = self.headers.get("X-SafeEject-Token", "")
+        if secrets.compare_digest(token.encode("utf-8"), self.server.csrf_token.encode("utf-8")):
+            return True
+        self._send_json({"error": "This page isn't connected to SafeEject. Reload it, or open the address shown "
+                                  "in the terminal window where SafeEject runs."}, status=403)
+        return False
+
     def _send_json(self, data: Union[dict, list], status: int = 200):
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
@@ -1423,12 +1744,16 @@ class SafeEjectHandler(SimpleHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != "HEAD":
+            self.wfile.write(body)
 
     def end_headers(self):
         # Never let the browser cache anything: after an update, or when another
         # version used this port before, stale scripts would mix old and new UI.
         self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+        # No other page may show this one in a frame and trick the user into clicking it
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
         super().end_headers()
 
     @staticmethod
@@ -1442,6 +1767,10 @@ class SafeEjectHandler(SimpleHTTPRequestHandler):
         self.send_header("Allow", "GET, POST, OPTIONS")
         self.end_headers()
 
+    def do_HEAD(self):
+        if self._validate_source():
+            super().do_HEAD()
+
     def do_GET(self):
         if not self._validate_source():
             return
@@ -1450,11 +1779,11 @@ class SafeEjectHandler(SimpleHTTPRequestHandler):
         query = parse_qs(parsed.query)
         backend = self.server.backend
 
-        if path == "/api/session":
-            self._send_json({"token": self.server.csrf_token})
+        # The page and the status say nothing about this Mac; everything else needs the token
+        if path.startswith("/api/") and path != "/api/status" and not self._validate_token():
             return
 
-        elif path == "/api/volumes":
+        if path == "/api/volumes":
             volumes = backend.volumes()
             self._send_json({"volumes": volumes, "count": len(volumes)})
             return
@@ -1470,7 +1799,8 @@ class SafeEjectHandler(SimpleHTTPRequestHandler):
                 self._send_json({"error": str(e), "stage": "scan_failed"}, status=503)
                 return
             self._send_json({"volume": volume, "locks": locks, "count": len(locks),
-                             "warnings": getattr(locks, "warnings", [])})
+                             "warnings": getattr(locks, "warnings", []), "notes": getattr(locks, "notes", []),
+                             "also_ejects": getattr(locks, "also_ejects", [])})
             return
 
         elif path == "/api/spotlight":
@@ -1489,11 +1819,7 @@ class SafeEjectHandler(SimpleHTTPRequestHandler):
         return super().do_GET()
 
     def do_POST(self):
-        if not self._validate_source():
-            return
-        token = self.headers.get("X-SafeEject-Token", "")
-        if not secrets.compare_digest(token.encode('utf-8'), self.server.csrf_token.encode('utf-8')):
-            self._send_json({"error": "Invalid session token. Reload the page."}, status=403)
+        if not self._validate_source() or not self._validate_token():
             return
         parsed = urlparse(self.path)
         path = parsed.path
@@ -1522,7 +1848,7 @@ class SafeEjectHandler(SimpleHTTPRequestHandler):
             self._send_json({"error": "A valid JSON object and Content-Length are required."}, status=400)
             return
 
-        for flag in ("force", "include_system", "enabled"):
+        for flag in ("force", "enabled"):
             if flag in payload and type(payload[flag]) is not bool:
                 self._send_json({"error": f"{flag} must be a boolean."}, status=400)
                 return
@@ -1533,11 +1859,20 @@ class SafeEjectHandler(SimpleHTTPRequestHandler):
             if type(pid) is not int or pid <= 1:
                 self._send_json({"error": "Invalid or missing PID."}, status=400)
                 return
-            started = payload.get("started")
-            if started is not None and type(started) is not str:
-                self._send_json({"error": "started must be text."}, status=400)
+            volume, started = payload.get("volume"), payload.get("started")
+            if not self._valid_path(volume) or type(started) is not str:
+                self._send_json({"error": "The volume and started parameters are required."}, status=400)
                 return
-            result = backend.kill(pid, force, started)
+            # This closes what keeps a disk busy; it is not a way to close any program
+            try:
+                holds_disk = any((lock["pid"], lock["started"]) == (pid, started) for lock in backend.locks(volume))
+            except LockScanError as e:
+                self._send_json({"error": str(e), "stage": "scan_failed"}, status=503)
+                return
+            if holds_disk:
+                result = backend.kill(pid, force, started)
+            else:
+                result = QuitResult(False, f"PID {pid} isn't using this disk anymore, so nothing was sent to it.", "changed")
             self._send_json(result._asdict(), status=200 if result.success else 400)
             return
 
@@ -1555,7 +1890,7 @@ class SafeEjectHandler(SimpleHTTPRequestHandler):
                 self._send_json({"error": "started must map PIDs to text."}, status=400)
                 return
             only = None if pids is None else {pid: started.get(str(pid)) for pid in pids}
-            result = backend.kill_all(volume, payload.get("force", False), payload.get("include_system", False), only)
+            result = backend.kill_all(volume, payload.get("force", False), only)
             self._send_json(result)
             return
 
@@ -1566,7 +1901,7 @@ class SafeEjectHandler(SimpleHTTPRequestHandler):
                 return
             result = backend.eject(volume)
             # "Unmounted, but not ejected" is a result to act on, not a failed request
-            done = result.get("success") or result.get("stage") == "unmounted_only"
+            done = result.get("success") or result.get("stage") in UNPLUG_WARNING_STAGES
             self._send_json(result, status=200 if done else 400)
             return
 
@@ -1586,6 +1921,12 @@ class SafeEjectHandler(SimpleHTTPRequestHandler):
                 return
             result = backend.reveal(target)
             self._send_json(result, status=200 if result.get("success") else 400)
+            return
+
+        elif path == "/api/quit":
+            self._send_json({"success": True})
+            # Waits for the server loop to end, so it can't run in the request itself
+            threading.Thread(target=self.server.shutdown).start()
             return
 
         self._send_json({"error": "Not found."}, status=404)
@@ -1612,7 +1953,8 @@ def confirm(prompt: str) -> bool:
         return False
     try:
         return input(prompt).strip().lower() in {"y", "yes"}
-    except EOFError:
+    except (EOFError, KeyboardInterrupt):
+        print()
         return False
 
 
@@ -1626,6 +1968,21 @@ def format_origin(origin: dict) -> str:
     return ", ".join(parts)
 
 
+def open_in_browser(url: str) -> None:
+    """
+    Opens the dashboard. The address holds the token, so it goes through stdin:
+    other users of this Mac can read the arguments of every command.
+    """
+    try:
+        res = subprocess.run(["osascript"], input=f'open location "{url}"', capture_output=True, text=True,
+                             timeout=SCAN_TIMEOUT)
+        opened = res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        opened = False
+    if not opened:
+        print("Couldn't open the browser. Open the address above yourself.", file=sys.stderr)
+
+
 def run_cli(args) -> int:
     """Runs a terminal command without the dashboard; returns the exit code."""
     if args.list:
@@ -1636,22 +1993,34 @@ def run_cli(args) -> int:
             tag = "[external]" if v["is_external"] else "[internal]"
             print(f"• {v['name']:<18} {tag:<10} {v['fs_type']:<6} {v['used_percent']:>5}%  -> {v['mount_point']}")
         print()
-        return 0
 
     target = args.scan or args.eject or args.kill_all
     if target:
+        if args.kill_all and not is_external_mount(target):
+            print(BULK_CLOSE_REFUSED, file=sys.stderr)
+            return 1
         try:
-            locks = get_disk_locks(target)
+            # Ejecting takes the other volumes of the disk along, so their programs count too.
+            # A bulk close only covers the named volume, and so does the list shown before it.
+            whole_disk = args.eject or (args.scan and not args.kill_all)
+            locks = get_whole_disk_locks(target) if whole_disk else get_disk_locks(target)
         except LockScanError as e:
             print(f"Lock scan failed: {e}", file=sys.stderr)
             return 1
-        print(f"\n'{target}': {len(locks)} process(es) holding the disk")
+        print(f"\n'{target}': {count_processes(len(locks))} using the disk")
         print("-" * 65)
         warnings = getattr(locks, "warnings", [])
         for warning in warnings:
             print(f"! {warning}")
+        for note in getattr(locks, "notes", []):
+            print(f"Note: {note}")
+        also_ejects = ", ".join(f"'{os.path.basename(path)}'" for path in getattr(locks, "also_ejects", []))
+        if also_ejects:
+            print(f"Ejecting this disk also ejects {also_ejects}.")
         if not locks:
-            print("Nothing else was found." if warnings else "Nothing is holding this disk. It's safe to eject.")
+            print("Nothing else was found." if warnings else "SafeEject found nothing that is using this disk.")
+            if args.scan and os.geteuid() != 0:
+                print("Run the same scan with sudo to include the programs of macOS and of other users.")
         else:
             for item in locks:
                 origin = format_origin(item["origin"])
@@ -1661,10 +2030,9 @@ def run_cli(args) -> int:
                     print(f"     ↳ {KIND_LABELS.get(f['kind'], f['kind']):<18} {f['path']}")
                 if item["file_count"] > 3:
                     print(f"     ↳ ...and {item['file_count'] - 3} more")
-                if item.get("category_id") in WORK_CATEGORIES:
-                    print(f"     ! {work_message(item)}")
-                elif item.get("runs_work"):
-                    print(f"     ! {owner_message(item)}")
+                # The advice about browsers is for people who look at the dashboard
+                if item.get("advice") and (item.get("runs_work") or not item.get("is_browser")):
+                    print(f"     ! {item['advice']}")
         print()
 
         exit_code = 0
@@ -1681,7 +2049,9 @@ def run_cli(args) -> int:
             print(f"Closed: {res['killed_count']}, skipped: {res['skipped_count']}, failed: {res['failed_count']}, "
                   f"left running: {res['held_count']}")
             for item in res["failed"]:
-                print(f"  Not closed: {item['name']} (PID {item['pid']}). {item['error']}")
+                step = (" Add --force to force quit it. Unsaved work in it will be lost."
+                        if item.get("reason") == "timeout" and not args.force else "")
+                print(f"  Not closed: {item['name']} (PID {item['pid']}). {item['error']}{step}")
             for item in res["held"]:
                 print(f"  Left running: {item['reason']}")
             for item in res["unapproved"]:
@@ -1704,27 +2074,117 @@ def run_cli(args) -> int:
     return 0
 
 
+HELP_EXAMPLES = """\
+VOLUME is the name of a disk, such as MyDisk, or its full path, such as /Volumes/MyDisk.
+
+examples:
+  safe-eject                       open the dashboard in your browser
+  safe-eject --list                list the disks and their paths
+  safe-eject --scan MyDisk         show what is using a disk, and why
+  safe-eject --kill-all MyDisk     ask everything using it to quit
+  safe-eject --eject "My Disk"     eject it
+
+From a source copy, use "python3 safe_eject.py" in place of "safe-eject".
+"""
+
+
+def disk_argument(value: str) -> str:
+    """Accepts the bare name of a mounted disk next to its full path."""
+    def plain(name):
+        return unicodedata.normalize("NFC", name).casefold()
+
+    if value.strip() and "/" not in value:
+        try:
+            for entry in os.listdir("/Volumes"):
+                path = os.path.join("/Volumes", entry)
+                if plain(entry) == plain(value) and os.path.ismount(path):
+                    return path
+        except OSError:
+            pass
+    return value
+
+
+def port_number(value: str) -> int:
+    if not value.isdigit() or not 1 <= int(value) <= 65535:
+        raise argparse.ArgumentTypeError(f"'{value}' isn't a port. Use a number from 1 to 65535.")
+    return int(value)
+
+
+def running_copy(port: int) -> Optional[dict]:
+    """Asks whoever uses the port whether it is SafeEject. Returns its status, or None."""
+    connection = http.client.HTTPConnection(LOCAL_HOST, port, timeout=2)
+    try:
+        connection.request("GET", "/api/status")
+        status = json.loads(connection.getresponse().read(4096))
+        known = status.get("status") == "running" and isinstance(status.get("version"), str) and "demo" in status
+        return status if known else None
+    except (OSError, http.client.HTTPException, ValueError, AttributeError):
+        return None
+    finally:
+        connection.close()
+
+
+def port_in_use(port: int, demo: bool, reason: str) -> tuple[str, bool]:
+    """Explains why the port isn't free, and whether the copy that uses it can simply be opened."""
+    other = f"use another port: --port {port + 1 if port != 65535 else 5005}"
+    copy = running_copy(port)
+    if copy is None:
+        return f"Couldn't open port {port} ({reason}). You can {other}", False
+    if copy["version"] != __version__:
+        return (f"SafeEject {copy['version']} is already running on port {port}, and this is {__version__}. "
+                f"Stop the other one with Ctrl+C in its window, or {other}"), False
+    if copy["demo"] != demo:
+        what = "in demo mode, with made-up disks" if copy["demo"] else "with your real disks"
+        return (f"SafeEject is already running on port {port} {what}. "
+                f"Stop it with Ctrl+C in its window, or {other}"), False
+    return (f"SafeEject is already running: http://{LOCAL_HOST}:{port}\nIf the page can't use it, open the full address "
+            "shown in the window where it was started."), True
+
+
 def main():
-    parser = argparse.ArgumentParser(description="SafeEject: see what keeps a macOS disk busy and eject it safely.")
-    parser.add_argument("--port", type=int, default=5005, help="Dashboard port (default: 5005)")
+    parser = argparse.ArgumentParser(
+        prog="safe-eject", formatter_class=argparse.RawDescriptionHelpFormatter, epilog=HELP_EXAMPLES,
+        description="SafeEject: see what keeps a macOS disk busy and eject it safely.")
+    parser.add_argument("--port", type=port_number, default=5005, help="Dashboard port (default: 5005)")
     parser.add_argument("--no-browser", action="store_true", help="Don't open the browser on start")
     parser.add_argument("--demo", action="store_true", help="Run the dashboard with made-up disks and processes")
     parser.add_argument("--list", action="store_true", help="List mounted volumes")
-    parser.add_argument("--scan", type=str, metavar="VOLUME", help="Show the processes holding a volume")
-    parser.add_argument("--kill-all", type=str, metavar="VOLUME", help="Ask the apps and tools holding a volume to quit; copies, backups, virtual machines "
+    parser.add_argument("--scan", type=disk_argument, metavar="VOLUME", help="Show the processes holding a volume")
+    parser.add_argument("--kill-all", type=disk_argument, metavar="VOLUME", help="Ask the apps and tools holding a volume to quit; copies, backups, virtual machines "
                              "and attached disk images are left running")
-    parser.add_argument("--eject", type=str, metavar="VOLUME", help="Eject a volume safely; fails if the disk was only unmounted")
+    parser.add_argument("--eject", type=disk_argument, metavar="VOLUME", help="Eject a volume safely; fails if the disk was only unmounted")
     parser.add_argument("--force", action="store_true", help="Force quit (SIGKILL) with --kill-all; unsaved work is lost")
     parser.add_argument("--yes", "-y", action="store_true", help="Don't ask for confirmation with --kill-all")
     parser.add_argument("--version", action="version", version=f"SafeEject {__version__}")
 
     args = parser.parse_args()
+    os.environ["PATH"] = SYSTEM_PATH
+
+    if args.force and args.kill_all is None:
+        print("--force only works together with --kill-all, so it is ignored.", file=sys.stderr)
 
     # Terminal commands run without the dashboard
-    if args.list or args.scan or args.eject or args.kill_all:
+    paths = {name: getattr(args, name) for name in ("scan", "kill_all", "eject") if getattr(args, name) is not None}
+    if args.list or paths:
         if args.demo:
             parser.error("--demo only works with the dashboard")
-        raise SystemExit(run_cli(args))
+        if not all(path.strip() for path in paths.values()):
+            parser.error("the path of the disk is empty")
+        for name, path in paths.items():
+            setattr(args, name, os.path.realpath(path))
+        if len({getattr(args, name) for name in paths}) > 1:
+            parser.error("--scan, --kill-all and --eject have to name the same disk when you use them together")
+        # Started from a folder on the disk, SafeEject would hold the disk itself
+        os.chdir("/")
+        try:
+            raise SystemExit(run_cli(args))
+        except KeyboardInterrupt:
+            print("\nStopped." + (" Don't unplug the disk until it is gone from Finder." if args.eject else ""), file=sys.stderr)
+            raise SystemExit(130)
+
+    if os.geteuid() == 0 and not args.demo:
+        parser.exit(1, "The dashboard doesn't run as root, because it would act on the whole Mac. Start it without sudo.\n"
+                       "To see the processes of other users too, use: sudo safe-eject --scan /Volumes/MyDisk\n")
 
     # Dashboard. Only change the working directory when serving, not on import:
     # a server standing in its own folder would hold the disk it lives on.
@@ -1733,26 +2193,32 @@ def main():
     try:
         server = ThreadingHTTPServer((LOCAL_HOST, port), SafeEjectHandler)
     except OSError as e:
-        print(f"Couldn't open port {port} ({e.strerror}). Try another one: --port {port + 1}", file=sys.stderr)
-        raise SystemExit(1)
+        message, can_open = port_in_use(port, args.demo, e.strerror)
+        print(message, file=sys.stdout if can_open else sys.stderr)
+        if can_open and not args.no_browser:
+            # The browser that was used before still has the token of that copy
+            open_in_browser(f"http://{LOCAL_HOST}:{port}")
+        raise SystemExit(0 if can_open else 1)
     server.csrf_token = secrets.token_urlsafe(32)
     server.allowed_hosts = {LOCAL_HOST, "localhost"}
     server.backend = DemoBackend() if args.demo else LiveBackend()
-    url = f"http://{LOCAL_HOST}:{port}"
+    # Browsers never send the part after "#", and the page removes it from the address bar
+    url = f"http://{LOCAL_HOST}:{port}/#{server.csrf_token}"
     print("\n" + "=" * 55)
     print(f"  SafeEject {__version__}" + (" (demo mode)" if args.demo else ""))
     print(f"  Dashboard: {url}")
     print("  Press Ctrl+C to stop")
-    print("=" * 55 + "\n")
+    # Without a terminal, Python would keep the address to itself until the server stops
+    print("=" * 55 + "\n", flush=True)
 
     if not args.no_browser:
-        webbrowser.open(url)
+        open_in_browser(url)
 
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\nSafeEject stopped.")
-        server.shutdown()
+        pass
+    print("\nSafeEject stopped.")
 
 
 if __name__ == "__main__":
