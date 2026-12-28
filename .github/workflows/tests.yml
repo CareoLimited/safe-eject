@@ -4,11 +4,17 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v5
+      # Pinned to a commit, because a tag can be moved to other code
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
       # The oldest Python SafeEject supports is the one macOS ships with
       - name: Python tests (macOS system Python)
         run: /usr/bin/python3 --version && /usr/bin/python3 -m unittest discover tests/
