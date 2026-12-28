@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Callable, NamedTuple, Optional, Union
 from urllib.parse import urlparse, parse_qs
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 BASE_DIR = Path(__file__).resolve().parent
 WEB_DIR = BASE_DIR / "web"
